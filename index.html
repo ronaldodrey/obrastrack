@@ -965,6 +965,10 @@
   <input type="hidden" id="pedidoId">
   <div id="pdMelhBanner" style="display:none"></div>
   <div id="pdSituacao"></div>
+  <div class="modal-section pd-own-perm" id="pdSecCobranca" style="display:none">
+    <div class="modal-section-title" id="pdCobrancaTit">⭐ Cobranças do cliente</div>
+    <div id="pdCobrancaBody"></div>
+  </div>
   <div class="modal-section">
     <div class="modal-section-title">① Abertura — Identificação do Pedido (Analista)</div>
     <div class="fg-grid">
@@ -1031,6 +1035,16 @@
   <div class="modal-section">
     <div class="modal-section-title">① Ação do Analista</div>
     <div class="fg-grid">
+      <div class="fg" id="fgMatricula" style="display:none">
+        <label>Matrícula do imóvel foi apresentada?</label>
+        <select id="pdMatriculaApresentada" onchange="onMatriculaChange()">
+          <option value="">— selecione —</option>
+          <option value="sim">Sim</option>
+          <option value="nao">Não</option>
+          <option value="nao_se_aplica">Não se aplica</option>
+        </select>
+      </div>
+      <div id="pdMatriculaAviso" style="grid-column:1/-1;display:none"></div>
       <div class="fg">
         <label>Ação *</label>
         <select id="pdAcaoAnalista" onchange="onAcaoAnalistaChange()">
@@ -1038,6 +1052,7 @@
           <option value="Enviado para Projeto">Enviado para Projeto</option>
           <option value="Liberado sem Obra">Liberado sem Obra</option>
           <option value="Cancelado">Cancelado</option>
+          <option value="Despachado para Cancelamento">Despachar para cancelamento (irregularidade)</option>
           <option value="Abertura de Obra (Loteamento)">Abertura de Obra (Loteamento)</option>
           <option value="Abertura de Obra (Iluminação Pública)">Abertura de Obra (Iluminação Pública)</option>
         </select>
@@ -1070,9 +1085,11 @@
         <textarea id="pdEscopoProjeto" rows="3" style="width:100%;resize:vertical" placeholder="Descreva o que o projetista deve projetar (ex.: extensão de rede MT monofásica até o ponto do cliente, instalação de trafo 10 kVA, ramal BT…). O supervisor usa este texto para conferir se o projeto cumpriu o escopo."></textarea>
       </div>
       <div class="fg" id="fgMotivoCancelamento" style="display:none">
-        <label>Motivo do Cancelamento</label>
+        <label id="lblMotivoCancelamento">Motivo do Cancelamento</label>
         <input type="text" id="pdMotivoCancelamento" placeholder="Descreva o motivo">
       </div>
+      <div id="pdDespachoBox" style="grid-column:1/-1;display:none"></div>
+      <div id="pdMedida145Box" style="grid-column:1/-1;display:none"></div>
     </div>
   </div>
 
@@ -1134,7 +1151,7 @@
     <div id="pdPagamentoBody" style="margin-top:8px"></div>
   </details>
   <details class="modal-section pd-own-perm" id="pdSecReanalise" style="display:none">
-    <summary class="modal-section-title" style="cursor:pointer">🔄 Reanálise documental</summary>
+    <summary class="modal-section-title" style="cursor:pointer">📄 Análises documentais (#Analise1, #Analise2…)</summary>
     <div id="pdReanaliseBody" style="margin-top:8px"></div>
   </details>
   <details class="modal-section pd-own-perm" id="pdSecTimeline" style="display:none">
@@ -1156,7 +1173,7 @@
   <h2>Parâmetros de Pedidos</h2>
   <div class="fg-grid">
     <div class="fg"><label>Prazo de referência do projetista (dias)</label><input type="number" id="prmPrazoProjetista" min="1"></div>
-    <div class="fg"><label>Prazo de cada reanálise (dias)</label><input type="number" id="prmPrazoReanalise" min="1"></div>
+    <div class="fg"><label>Prazo de cada análise documental a partir da #Analise2 (dias)</label><input type="number" id="prmPrazoReanalise" min="1"></div>
     <div class="fg"><label>Prazo do Analista para definir a ação (dias)</label><input type="number" id="prmPrazoAnalista" min="1"></div>
     <div class="fg"><label>Fator de estrada (distância do projetista)</label><input type="number" id="prmFatorEstrada" min="1" step="0.05"></div>
     <div class="fg"><label>Matrícula: avisar se atualizada há mais de (dias)</label><input type="number" id="prmMatriculaDias" min="1"></div>
