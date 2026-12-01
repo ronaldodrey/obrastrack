@@ -11350,6 +11350,9 @@ const TIPOS_SOLICITACAO = {
   'Remoção e Deslocamento':        {tipoPedido:'R1', prazoDias:45},
   'Troca de Padrão':               {tipoPedido:'R1', prazoDias:30},
 };
+// Tipos que são obra Celesc (não são pedido de cliente). Os demais, inclusive PVNT, são obra cliente.
+const TIPOS_OBRA_CELESC = ['Melhorias','Alimentadores','Equipamentos Especiais'];
+const MOTIVO_CANC_SEM_MATRICULA = 'Falta de documento de posse (matrícula)';
 
 // Checklist padrão (valor inicial) — o Gerente altera pela tela "⚙️ Configurar Checklist".
 const CHECKLIST_PADRAO = {
@@ -11359,8 +11362,14 @@ const CHECKLIST_PADRAO = {
 };
 
 const PROJETISTAS_PEDIDO = ['Tonimar','Valdir','Claudionei','Não informado','Copia','Jucimar Outro'];
-const ACOES_ANALISTA = ['Enviado para Projeto','Liberado sem Obra','Cancelado','Abertura de Obra (Loteamento)','Abertura de Obra (Iluminação Pública)'];
+const ACOES_ANALISTA = ['Enviado para Projeto','Liberado sem Obra','Cancelado','Despachado para Cancelamento','Abertura de Obra (Loteamento)','Abertura de Obra (Iluminação Pública)'];
+// Etapa 4: o Analista despacha (irregularidade) e o Gerente da região efetiva o cancelamento.
+const ACAO_DESPACHO_CANC = 'Despachado para Cancelamento';
+// Etapa 5: canais da estrela de cobrança.
+const CANAIS_COBRANCA = ['Loja','Telefone','Ouvidoria','Outro'];
 const ORGAOS_COMPETENTES = ['IMA','DNIT','DINFRA'];
+// Ações que encaminham o pedido direto como obra ODI (não rodam o fluxo de projeto) e exigem a Medida 145 no SAP.
+const ACOES_ABERTURA_OBRA = ['Abertura de Obra (Loteamento)','Abertura de Obra (Iluminação Pública)'];
 
 // Gerente responsável por município (definido previamente).
 const GERENTES_MUNICIPIOS = {
@@ -11372,7 +11381,7 @@ const GERENTES_MUNICIPIOS = {
 // Parâmetros editáveis pelo Gerente (⚙️ Parâmetros). Prazos abaixo são valores iniciais a ajustar.
 const PEDIDOS_PARAMS_PADRAO = {
   prazoProjetistaDias: 15,   // referência: quanto o projetista deveria levar para devolver o projeto
-  prazoReanaliseDias: 5,     // prazo para concluir uma reanálise documental
+  prazoAnaliseDocDias: 20,   // prazo de cada análise documental a partir da #Analise2 (conta da abertura da análise)
   prazoAnalistaDias: 15,     // prazo (dias corridos da abertura) para o Analista definir: projeto / liberar sem obra / etc.
   fatorEstrada: 1.3,         // correção da distância em linha reta (Lages → equipamento) para estimar o percurso por estrada
   matriculaValidadeDias: 365,// matrícula atualizada há mais que isso gera aviso
@@ -11396,9 +11405,11 @@ const PEDIDO_STATUS_LISTA = [
   'Aguardando Validação do projeto',
   'Aguardando Reprojeto',
   'Aguardando Enquadramento',
+  'Aguardando revisão do Enquadramento',
   'Pedido atendido – Orçamento encaminhado',
   'Encerrado – Liberado sem Obra',
   'Encerrado – Cancelado',
+  'Aguardando Cancelamento (Gerente)',
   'Encaminhado ODI – Loteamento',
   'Encaminhado ODI – Iluminação Pública',
 ];
@@ -11431,6 +11442,19 @@ function pedidoEhRural(p){ return p.tipoSolicitacao===RURAL; }
 function terceirosNecessarios(p){ return pedidoEhRural(p) && p.analiseProjeto?.terceiros==='sim'; }
 function statusEhEncerrado(status){ return !!status && status.indexOf('Encerrado')===0; }
 
+// ── Matrícula na triagem (Etapa 1) ───────────────────
+// matriculaApresentada: '' (não informado) · 'sim' · 'nao' · 'nao_se_aplica'
+function pedidoEhObraCelesc(p){ return TIPOS_OBRA_CELESC.includes(p.tipoSolicitacao); }
+function pedidoExigeMatricula(p){ return !!p.tipoSolicitacao && !pedidoEhObraCelesc(p); }
+// Mensagem de bloqueio ao ENVIAR PARA PROJETO pela primeira vez; null quando pode enviar.
+function bloqueioEnvioProjetoMatricula(p){
+  if(!pedidoExigeMatricula(p)) return null;
+  const m=p.matriculaApresentada||'';
+  if(!m) return 'Informe se a matrícula foi apresentada antes de enviar para projeto.';
+  if(m==='nao') return 'Matrícula não apresentada: não é possível enviar para projeto. Sugestão: cancelar com o motivo "'+MOTIVO_CANC_SEM_MATRICULA+'".';
+  return null;
+}
+
 // Item "Autorização de Passagem de Terceiros" (rural) só vale quando o Gerente define que é necessária.
 function itemChecklistCondicionalTerceiros(p,item){ return pedidoEhRural(p) && /TERCEIROS/.test(pdNorm(item.documento)); }
 function itemChecklistAplicavel(p,item){ return itemChecklistCondicionalTerceiros(p,item) ? terceirosNecessarios(p) : true; }
@@ -11444,6 +11468,7 @@ function analiseDocumentalOk(p){
   if(!pedidoEhRural(p)) return true;
   if(!p.analiseDocumentalConcluida) return false;
   if(terceirosNecessarios(p) && !p.terceirosConferido) return false;
+  if(analiseDocAberta(p)) return false;   // #Analise2 em diante em andamento
   return true;
 }
 
@@ -11452,13 +11477,18 @@ function computeStatusPedido(p){
   if(!p.acaoAnalista) return 'Analista Verificando';
   if(p.acaoAnalista==='Liberado sem Obra') return 'Encerrado – Liberado sem Obra';
   if(p.acaoAnalista==='Cancelado') return 'Encerrado – Cancelado';
+  if(p.acaoAnalista===ACAO_DESPACHO_CANC) return cancelamentoEfetivado(p)?'Encerrado – Cancelado':'Aguardando Cancelamento (Gerente)';
   if(p.acaoAnalista==='Abertura de Obra (Loteamento)') return 'Encaminhado ODI – Loteamento';
   if(p.acaoAnalista==='Abertura de Obra (Iluminação Pública)') return 'Encaminhado ODI – Iluminação Pública';
   if(!p.dataEncaminhamentoProjetista) return 'Analista Verificando';
   const checklistOk=checklistConcluidoOuDispensado(p);
   const analiseOk=analiseDocumentalOk(p);
   const projetoEntregue=!!p.dataRetornoProjetista;
-  if(p.dataEnquadramento) return 'Pedido atendido – Orçamento encaminhado';
+  if(p.dataEnquadramento){
+    if(analiseDocAberta(p)) return 'Aguardando análise documental';
+    if(revisaoEnquadramentoPendente(p)) return 'Aguardando revisão do Enquadramento';
+    return 'Pedido atendido – Orçamento encaminhado';
+  }
   if(p.reprojetoPendente) return 'Aguardando Reprojeto';
   if(p.validacaoGerenteOk){
     if(!checklistOk) return 'Aguardando check-list documental e análise documental';
@@ -11555,17 +11585,114 @@ function pdDistEstimadaKm(p){
 }
 function pdNumKm(v){ const n=parseFloat(String(v==null?'':v).replace(',','.')); return isNaN(n)?null:n; }
 
-// ── Reanálise / órgãos / campo ───────────────────────
-function reanaliseAberta(p){ return (p.reanalises||[]).find(r=>!r.concluidaEm)||null; }
-function reanalisePrazo(r){ return r? pdAddDias(r.abertaEm, r.prazoDias!=null?r.prazoDias:pedidosParams.prazoReanaliseDias):null; }
+// ── Análises documentais em rodadas (Etapa 6) ────────
+// p.analisesDoc = [{n, abertaEm, abertaPor, motivo, prazoDias, itens, novas, concluidaEm, concluidaPor}]
+//   itens: pendências trazidas da análise anterior, cada uma com situacao 'resolvido' | 'pendente' e obs
+//   novas: pendências encontradas nesta análise (na #Analise1, tudo o que a análise detalhada apontou)
+//   pendência = {id, texto, nivel:'erro'|'obs', origem:n}. Itens amarelos (avisos) entram como observação.
+// Hoje só a Ligação nova Rural tem análise documental; nos demais tipos a #Analise1 "não se aplica".
+function pedidoTemAnaliseDocumental(p){ return pedidoEhRural(p); }
+function analiseDocNome(a){ return '#Analise'+a.n; }
+function arPendenciasDocumentais(p,a){
+  return arGerarFeedback(p,a,{soDocumental:true}).filter(i=>i.n!=='ok').map(i=>({texto:i.t, nivel:i.n==='erro'?'erro':'obs'}));
+}
+function analiseDoc1(p,a,hoje,por){
+  return {n:1, abertaEm:p.dataEncaminhamentoProjetista||p.dataAberturaPedido||hoje, abertaPor:null, motivo:'Análise inicial',
+    itens:[], novas:arPendenciasDocumentais(p,a).map((x,i)=>({...x,id:'1.'+(i+1),origem:1})), concluidaEm:hoje, concluidaPor:por||null};
+}
+// Lista das análises. Pedido antigo com a análise concluída (sem a lista) vira a #Analise1, sem gravar.
+function analisesDocumentais(p){
+  if(Array.isArray(p.analisesDoc) && p.analisesDoc.length) return p.analisesDoc;
+  if(pedidoTemAnaliseDocumental(p) && p.analiseDocumentalConcluida){
+    const a=analiseDoc1(p, arMesclar(p.analiseRural), p.analiseDocumentalEm||null, p.analiseDocumentalPor||null);
+    a.legado=true; return [a];
+  }
+  return [];
+}
+function analiseDocAberta(p){ return analisesDocumentais(p).find(a=>!a.concluidaEm)||null; }
+function ultimaAnaliseDocConcluida(p){ const l=analisesDocumentais(p).filter(a=>a.concluidaEm); return l.length?l[l.length-1]:null; }
+// O que continua em aberto depois da última análise concluída (erros = pendências; obs = observações).
+function pendenciasConsolidadas(p){
+  const u=ultimaAnaliseDocConcluida(p); if(!u) return [];
+  return [...(u.itens||[]).filter(i=>i.situacao!=='resolvido'), ...(u.novas||[])]
+    .map(i=>({id:i.id, texto:i.texto, nivel:i.nivel, origem:i.origem||u.n}));
+}
+function prazoAnaliseDoc(a){
+  if(!a || a.n<2 || !a.abertaEm) return null;
+  return pdAddDias(a.abertaEm, a.prazoDias!=null?a.prazoDias:(pedidosParams.prazoAnaliseDocDias||20));
+}
+function podeAbrirNovaAnaliseDoc(p){
+  return pedidoTemAnaliseDocumental(p) && p.acaoAnalista==='Enviado para Projeto' && !!ultimaAnaliseDocConcluida(p) && !analiseDocAberta(p);
+}
+function novaAnaliseDoc(p, motivo, por, hoje, prazoDias){
+  const n=analisesDocumentais(p).length+1;
+  return {n, abertaEm:hoje, abertaPor:por||null, motivo:String(motivo||'').trim(), prazoDias,
+    itens:pendenciasConsolidadas(p).map(i=>({...i, situacao:'', obs:''})), novas:[], concluidaEm:null, concluidaPor:null};
+}
+function bloqueioAbrirAnaliseDoc(p, motivo){
+  if(!podeAbrirNovaAnaliseDoc(p)) return analiseDocAberta(p)?'Já existe uma análise em andamento ('+analiseDocNome(analiseDocAberta(p))+').':'A #Analise1 ainda não foi concluída.';
+  if(!String(motivo||'').trim()) return 'Informe o motivo da nova análise (qual documento chegou ou o que precisa ser reconferido).';
+  return null;
+}
+function bloqueioConcluirAnaliseDoc(a){
+  if(!a || a.concluidaEm) return 'Nenhuma análise em andamento.';
+  const f=(a.itens||[]).filter(i=>i.situacao!=='resolvido' && i.situacao!=='pendente');
+  if(f.length) return 'Marque cada pendência como "Resolvido" ou "Continua pendente" ('+f.length+' sem resposta).';
+  return null;
+}
+function feedbackConsolidadoTexto(p){
+  const u=ultimaAnaliseDocConcluida(p); if(!u) return '';
+  const l=pendenciasConsolidadas(p), er=l.filter(i=>i.nivel==='erro'), ob=l.filter(i=>i.nivel!=='erro');
+  let t='Situação documental — Nota '+(p.nota||'')+' (após a '+analiseDocNome(u)+')\n';
+  if(!l.length) return t+'Sem pendências documentais.';
+  if(er.length) t+='Pendências:\n'+er.map(i=>'• '+i.texto).join('\n')+'\n';
+  if(ob.length) t+='Observações:\n'+ob.map(i=>'• '+i.texto).join('\n');
+  return t.trim();
+}
+// Nova análise concluída depois do enquadramento: o Gerente precisa revisar o enquadramento.
+function revisaoEnquadramentoPendente(p){ return !!(p.dataEnquadramento && p.revisaoEnquadramento && p.revisaoEnquadramento.pendente); }
+
+// ── Reanálise (agora = análise #2 em diante em andamento) / órgãos / campo ──
+function reanaliseAberta(p){ const a=analiseDocAberta(p); return a && a.n>=2 ? a : null; }
+function reanalisePrazo(r){ return prazoAnaliseDoc(r); }
 function orgaosPendentes(p){
   const ol=p.orgaosLiberacao||{};
   return Object.keys(ol).filter(o=>!ol[o].liberadoEm);
 }
 function campoPendente(p){ return !!(p.verificacaoCampo && p.verificacaoCampo.necessaria && !p.verificacaoCampo.realizadaEm); }
-function podeAbrirReanalise(p){
-  return p.acaoAnalista==='Enviado para Projeto' && (!!p.checklistConcluido || !!p.analiseDocumentalConcluida);
+// Etapa 2: ao marcar "Sim", o Gerente descreve o que verificar (só quando não há reprojeto, pois aí a análise não é concluída).
+function campoVerificacaoBloqueio(d){
+  if(d && d.verificacaoCampo==='sim' && d.reprojeto!=='sim' && !String(d.campoOQueVerificar||'').trim())
+    return 'Descreva o que deve ser verificado em campo.';
+  return null;
 }
+// Etapa 4: despacho para cancelamento. cancelamentoDespacho = {despachadoEm, despachadoPor, efetivadoEm, efetivadoPor}
+function cancelamentoEfetivado(p){ return !!(p.cancelamentoDespacho && p.cancelamentoDespacho.efetivadoEm); }
+function despachoCancelamentoPendente(p){ return p.acaoAnalista===ACAO_DESPACHO_CANC && !cancelamentoEfetivado(p); }
+// Bloqueios ao salvar a ação do Analista. existente = pedido gravado; null quando pode salvar.
+function bloqueioAcaoCancelamento(existente, acaoNova, motivo){
+  const ex=existente||{};
+  if(ex.acaoAnalista===ACAO_DESPACHO_CANC && cancelamentoEfetivado(ex) && acaoNova!==ACAO_DESPACHO_CANC)
+    return 'Cancelamento já efetivado pelo Gerente. Para mudar a ação, o Gerente precisa desfazer a efetivação.';
+  if(acaoNova===ACAO_DESPACHO_CANC && !String(motivo||'').trim()) return 'Informe o motivo do despacho para cancelamento (irregularidade).';
+  return null;
+}
+
+// Etapa 5: estrela de cobrança. cobrancas = [{em, por, perfil, canal, obs}]
+function pdEstrelas(p){ return (p.cobrancas||[]).length; }
+function pdUltimaCobranca(p){ const l=p.cobrancas||[]; return l.length?l[l.length-1]:null; }
+function cobrancaInvalida(c){
+  if(!c || !CANAIS_COBRANCA.includes(c.canal)) return 'Escolha o canal da cobrança (Loja, Telefone, Ouvidoria ou Outro).';
+  if(c.canal==='Outro' && !String(c.obs||'').trim()) return 'Canal "Outro": descreva na observação qual foi o canal.';
+  return null;
+}
+// Ordenação: mais estrelas primeiro (0 quando empatam).
+function pdCmpEstrelas(a,b){ return pdEstrelas(b)-pdEstrelas(a); }
+
+// Etapa 3: Medida 145 no SAP para pedidos encaminhados como Abertura de Obra (Loteamento/IP).
+function pedidoEhAberturaObra(p){ return ACOES_ABERTURA_OBRA.includes(p.acaoAnalista); }
+function medida145Pendente(p){ return pedidoEhAberturaObra(p) && !(p.medida145 && p.medida145.lancadaEm); }
+function campoOQueVerificar(p){ return String((p.verificacaoCampo && p.verificacaoCampo.oQueVerificar)||'').trim(); }
 
 // ── Quem precisa agir agora ──────────────────────────
 function acoesPendentes(p){
@@ -11578,7 +11705,12 @@ function acoesPendentes(p){
     :pa.tipo==='pausado'?' — prazo do analista pausado (Medida 34)':'';
   if(!acao){ add(['Analista'],'Definir a ação do pedido (enviar a projeto, liberar sem obra, cancelar ou abrir obra)'+paTxt,{atraso:pa.tipo==='vencido'}); return out; }
   if(acao==='Liberado sem Obra'||acao==='Cancelado') return out;
+  if(acao===ACAO_DESPACHO_CANC){
+    if(!cancelamentoEfetivado(p)) add(['Gerente'],'Efetivar o cancelamento despachado pelo Analista'+(p.motivoCancelamento?' — motivo: '+p.motivoCancelamento:''),{gerente:gerenteDoMunicipio(p.municipio), cancelamento:true});
+    return out;
+  }
   if(acao==='Abertura de Obra (Loteamento)'||acao==='Abertura de Obra (Iluminação Pública)'){
+    if(medida145Pendente(p)) add(['Analista'],'Imputar a Medida 145 no SAP (pedido encaminhado como obra ODI)',{medida145:true});
     add(['Adm_ODI'],'Tratar como obra ODI ('+(acao.indexOf('Loteamento')>=0?'Loteamento':'Iluminação Pública')+')'); return out;
   }
   if(!p.dataEncaminhamentoProjetista){ add(['Analista'],'Definir o projetista e encaminhar o pedido para projeto'+paTxt,{atraso:pa.tipo==='vencido'}); return out; }
@@ -11603,7 +11735,7 @@ function acoesPendentes(p){
     const e=p.orgaosLiberacao[o];
     add(['Gerente'], e.cienteEm?('Aguardar a liberação do '+o):('Dar ciência e encaminhar ao '+o), {gerente:g, orgao:o});
   });
-  if(campoPendente(p)) add(['Gerente'],'Providenciar a verificação em campo',{gerente:g, campo:true});
+  if(campoPendente(p)){ const oq=campoOQueVerificar(p); add(['Gerente'],'Providenciar a verificação em campo'+(oq?' — verificar: '+(oq.length>80?oq.slice(0,80)+'…':oq):''),{gerente:g, campo:true}); }
   if(preAnalisePendente(p)) add(['Estagiário'],'Pré-análise do projeto (materiais orçados e km de rede projetada/retirada)',{preAnalise:true});
   pagamentosPendentes(p).forEach(x=>{
     if(x.tipo==='projeto') add(['Analista'],'Pagar o projeto'+(p.projetista?' — '+p.projetista:'')+(preAnaliseFeita(p)?'':' (falta a pré-análise com os km de rede)'),{pagamento:true});
@@ -11611,7 +11743,8 @@ function acoesPendentes(p){
     else add(['Analista'],'Pagar o reprojeto #'+x.n+(p.projetista?' — '+p.projetista:''),{pagamento:true});
   });
   const r=reanaliseAberta(p);
-  if(r) add(rural?['Adm_ODI','Estagiário']:['Estagiário'],'Reanálise documental #'+r.n+' — até '+fmtTxt(reanalisePrazo(r)),{reanalise:true});
+  if(r){ const lim=reanalisePrazo(r); add(['Adm_ODI','Estagiário'],'Análise documental '+analiseDocNome(r)+' — até '+fmtTxt(lim),{reanalise:true, atraso:!!lim&&lim<pdHojeStr()}); }
+  if(revisaoEnquadramentoPendente(p)) add(['Gerente'],'Revisar o enquadramento — '+(p.revisaoEnquadramento.motivo||'nova análise documental concluída'),{gerente:g, revisaoEnq:true});
   return out;
 }
 function acaoRespLabel(a){ return a.resps.map(r=>r==='Gerente'&&a.gerente?'Gerente ('+a.gerente+')':r).join(' / '); }
@@ -11660,7 +11793,7 @@ function arJustificativaTexto(d){
   return (x.justificativa||'').trim();
 }
 // Retorna [{n:'erro'|'aviso'|'ok', t:texto}]
-function arGerarFeedback(p,a){
+function arGerarFeedback(p,a,opt){
   const out=[]; const E=t=>out.push({n:'erro',t}), W=t=>out.push({n:'aviso',t});
   const L=l=>(l||[]).map(x=>String(x).trim()).filter(Boolean);
   const m=a.matricula, s=a.solicitante, t=a.terceiros, am=a.ambiental, d=a.desenho;
@@ -11757,12 +11890,14 @@ function arGerarFeedback(p,a){
   // Checklist
   checklistPendentes(p).forEach(i=>E('Documento não entregue: '+i.documento+'.'));
 
-  // Órgãos competentes (definidos pelo Gerente na análise de projeto)
-  const ol=p.orgaosLiberacao||{};
-  Object.keys(ol).forEach(o=>{
-    if(!ol[o].liberadoEm) E('A execução depende de liberação do órgão competente '+o+' — ainda não liberado'+(ol[o].cienteEm?' (encaminhado em '+fmtTxt(ol[o].cienteEm)+')':'')+'.');
-  });
-  if(campoPendente(p)) W('Verificação em campo solicitada pelo Gerente — ainda não realizada.');
+  // Órgãos competentes e campo (definidos pelo Gerente) — fora das pendências documentais (opt.soDocumental)
+  if(!(opt && opt.soDocumental)){
+    const ol=p.orgaosLiberacao||{};
+    Object.keys(ol).forEach(o=>{
+      if(!ol[o].liberadoEm) E('A execução depende de liberação do órgão competente '+o+' — ainda não liberado'+(ol[o].cienteEm?' (encaminhado em '+fmtTxt(ol[o].cienteEm)+')':'')+'.');
+    });
+    if(campoPendente(p)) W('Verificação em campo solicitada pelo Gerente — ainda não realizada.');
+  }
 
   if(!out.length) out.push({n:'ok',t:'Nenhuma inconsistência identificada nas informações preenchidas.'});
   return out;
@@ -11870,7 +12005,8 @@ function pdAlertasHtml(p){
   const a=[];
   if(medida34Ativa(p)) a.push('<span style="color:#F59E0B;font-weight:700">⏸️ Medida 34</span>');
   if(checklistTemPendencia(p)) a.push('<span style="color:#EF4444;font-weight:700">⚠️ Pendência Documental</span>');
-  if(reanaliseAberta(p)) a.push('<span style="color:#3B82F6;font-weight:700">🔄 Reanálise</span>');
+  if(reanaliseAberta(p)) a.push('<span style="color:#3B82F6;font-weight:700">📄 '+analiseDocNome(reanaliseAberta(p))+'</span>');
+  if(revisaoEnquadramentoPendente(p)) a.push('<span style="color:#F59E0B;font-weight:700">⚠️ Revisar enquadramento</span>');
   if(orgaosPendentes(p).length) a.push('<span style="color:#8B5CF6;font-weight:700">🏛️ Órgão: '+orgaosPendentes(p).join(', ')+'</span>');
   if(campoPendente(p)) a.push('<span style="color:#06B6D4;font-weight:700">📍 Verif. em campo</span>');
   if(p.reprojetoPendente) a.push('<span style="color:#F97316;font-weight:700">♻️ Reprojeto</span>');
@@ -11909,6 +12045,7 @@ function pdPassaFiltros(it){
   if(f.municipio && p.municipio!==f.municipio) return false;
   if(f.gerente && gerenteDoMunicipio(p.municipio)!==f.gerente) return false;
   if(f.projetista && (p.projetista||'')!==f.projetista) return false;
+  if(f.estrela && !pdEstrelas(p)) return false;
   if(f.busca){
     const q=pdNorm(f.busca);
     const alvo=pdNorm([p.nota,p.municipio,p.tipoSolicitacao,p.projetista,p.equipamentoRef,p.analiseRural?.matricula?.numero,(p.analiseRural?.matricula?.donos||[]).join(' ')].join(' '));
@@ -11933,6 +12070,7 @@ function pdOrdena(items){
   const grupo=it=>(it.prazo.tipo==='ativo'||it.prazo.tipo==='vencido')?0:(it.prazo.tipo==='pausado'?1:2);
   return items.sort((a,b)=>{
     const ga=grupo(a), gb=grupo(b); if(ga!==gb) return ga-gb;
+    const st=pdCmpEstrelas(a.p,b.p); if(st) return st;   // mais cobrados sobem dentro do grupo
     if(ga===0||ga===1) return (a.prazo.limite||'').localeCompare(b.prazo.limite||'');
     return (b.p.dataAberturaPedido||'').localeCompare(a.p.dataAberturaPedido||'');
   });
@@ -11941,7 +12079,7 @@ function pdOrdena(items){
 window.pdSetVista=function(v){ _pdF.vista=v; if(_pdAba!=='todos') _pdAba='todos'; pdRenderLista(); };
 window.pdSetFiltro=function(k,v){ _pdF[k]=v; pdRenderLista(); };
 window.pdLimparFiltros=function(){
-  _pdF={busca:'',status:'',tipo:'',municipio:'',gerente:'',projetista:'',prazo:'',vista:_pdAba==='fila'?'minha':'ativos'};
+  _pdF={busca:'',status:'',tipo:'',municipio:'',gerente:'',projetista:'',prazo:'',estrela:false,vista:_pdAba==='fila'?'minha':'ativos'};
   const cont=document.getElementById('pgPedidosContent'); if(cont) cont.dataset.uid=''; renderPedidos();
 };
 
@@ -11975,6 +12113,7 @@ function pdMontaEsqueleto(cont){
         <option value="10">≤ 10 dias</option><option value="30">≤ 30 dias</option><option value="pausado">⏸️ Pausados (Medida 34)</option>
         <option value="dentro">✅ Enquadrados no prazo</option><option value="fora">⚠️ Enquadrados fora do prazo</option>
       </select>
+      <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;cursor:pointer"><input type="checkbox" id="pdFEstrela" style="width:auto" onchange="pdSetFiltro('estrela',this.checked)">⭐ Só com estrela</label>
       <button class="btn btn-secondary btn-sm" onclick="pdLimparFiltros()">Limpar</button>
       <span id="pdContagem" style="font-size:11px;color:var(--muted)"></span>
     </div>
@@ -12021,7 +12160,7 @@ function pdRenderLista(){
     card('resp:Analista','Analista','#06B6D4')+card('resp:Estagiário','Estagiário','#06B6D4')+card('resp:Adm_ODI','Adm_ODI','#06B6D4')+
     card('resp:Gerente','Gerente','#06B6D4')+card('resp:Projetista','Projetista','#06B6D4')+
     card('vencidos','Vencidos','#EF4444')+card('vence7','Vencem ≤ 7 d','#F97316')+
-    card('filaDoc','Fila análise doc.','#3B82F6')+card('reanalise','Fila reanálise','#3B82F6')+
+    card('filaDoc','Fila análise doc.','#3B82F6')+card('reanalise','Fila #Analise2+','#3B82F6')+
     card('orgaos','Órgãos compet.','#8B5CF6')+card('campo','Verif. campo','#06B6D4')+
     card('analista15','Analista > '+(pedidosParams.prazoAnalistaDias||15)+' d','#EF4444')+card('preAnalise','Pré-análise','#3B82F6')+card('pagar','Projeto a pagar','#F59E0B')+
     card('m34','Medida 34','#F59E0B')+card('pendDoc','Pend. documental','#EF4444')+card('todos','Todos','#888');
@@ -12031,7 +12170,7 @@ function pdRenderLista(){
   body.innerHTML=lista.map(it=>{
     const p=it.p, g=gerenteDoMunicipio(p.municipio), cor=pdCorPrazo(it.prazo);
     return `<tr style="cursor:pointer;border-bottom:1px solid var(--border);border-left:4px solid ${cor}" onclick="openPedidoModal('${p.id}')">
-      <td style="padding:8px"><div style="font-weight:700">${pdEsc(p.nota||'—')}</div><div style="font-size:10px;color:var(--muted)">${pdEsc(p.tipoPedido||'')} · ${pdEsc(p.tipoSolicitacao||'—')}</div></td>
+      <td style="padding:8px"><div style="font-weight:700">${pdEsc(p.nota||'—')} ${pdEstrelasHtml(p)}</div><div style="font-size:10px;color:var(--muted)">${pdEsc(p.tipoPedido||'')} · ${pdEsc(p.tipoSolicitacao||'—')}</div></td>
       <td style="padding:8px">${pdEsc(p.municipio||'—')}${p.flagOrgaoPublico?' 🏛️':''}<div style="font-size:10px;color:var(--muted)">${g?'Gerente: '+pdEsc(g):''}</div></td>
       <td style="padding:8px"><div style="font-weight:600">${pdEsc(it.status)}</div>${pdAlertasHtml(p)}</td>
       <td style="padding:8px">${pdAcoesHtml(it.acoes)}</td>
@@ -12084,6 +12223,28 @@ window.onTipoSolicitacaoChange=function(){
   const t=document.getElementById('pdTipoSolicitacao').value;
   const cfg=TIPOS_SOLICITACAO[t];
   document.getElementById('pdTipoPedidoPreview').textContent=cfg?`${cfg.tipoPedido} · prazo base: ${cfg.prazoDias} dias`:'—';
+  const exige=pedidoExigeMatricula({tipoSolicitacao:t});
+  document.getElementById('fgMatricula').style.display=exige?'flex':'none';
+  onMatriculaChange();
+};
+// Matrícula na triagem: "Não" mostra o aviso e a sugestão de cancelamento.
+window.onMatriculaChange=function(){
+  const box=document.getElementById('pdMatriculaAviso'); if(!box) return;
+  const exige=pedidoExigeMatricula({tipoSolicitacao:document.getElementById('pdTipoSolicitacao').value});
+  const m=document.getElementById('pdMatriculaApresentada').value;
+  if(!exige || m!=='nao'){ box.style.display='none'; box.innerHTML=''; return; }
+  const ed=podeGerenciarPedidos();
+  box.innerHTML=`<div style="background:rgba(239,68,68,.10);border:1px solid rgba(239,68,68,.5);border-radius:8px;padding:8px 10px;font-size:12px;color:#EF4444">
+    ⛔ <b>Matrícula não apresentada:</b> o pedido não pode ser enviado para projeto.
+    ${ed?`<div style="margin-top:6px"><button type="button" class="btn btn-secondary btn-sm" onclick="pdSugerirCancelSemMatricula()">Cancelar com o motivo "${pdEsc(MOTIVO_CANC_SEM_MATRICULA)}"</button></div>`:''}
+  </div>`;
+  box.style.display='';
+};
+window.pdSugerirCancelSemMatricula=function(){
+  document.getElementById('pdAcaoAnalista').value='Cancelado';
+  document.getElementById('pdMotivoCancelamento').value=MOTIVO_CANC_SEM_MATRICULA;
+  onAcaoAnalistaChange();
+  toast('Ação alterada para "Cancelado" com o motivo preenchido. Confira e clique em Salvar.','warn');
 };
 window.onAcaoAnalistaChange=function(){
   const a=document.getElementById('pdAcaoAnalista').value;
@@ -12092,7 +12253,122 @@ window.onAcaoAnalistaChange=function(){
   document.getElementById('fgEquipRef').style.display=a==='Enviado para Projeto'?'flex':'none';
   document.getElementById('fgEscopoProjeto').style.display=a==='Enviado para Projeto'?'flex':'none';
   pdEquipAvisoRender();
-  document.getElementById('fgMotivoCancelamento').style.display=a==='Cancelado'?'flex':'none';
+  document.getElementById('fgMotivoCancelamento').style.display=(a==='Cancelado'||a===ACAO_DESPACHO_CANC)?'flex':'none';
+  { const lb=document.getElementById('lblMotivoCancelamento'); if(lb) lb.textContent=a===ACAO_DESPACHO_CANC?'Motivo do despacho (irregularidade) *':'Motivo do Cancelamento'; }
+  pdRenderMedida145(_pdAtual());
+  pdRenderDespacho(_pdAtual());
+};
+// Estrela de cobrança: qualquer perfil do módulo registra (Gerente, Analista, Estagiário, Adm_ODI).
+function pdPodeCobrar(){ return !!me && ['analista','gerente','estagiario','adm_odi'].includes(me.perfil); }
+function pdEstrelasHtml(p){ const n=pdEstrelas(p); return n?`<span title="${n} cobrança(s) do cliente" style="color:#EAB308;font-weight:800;white-space:nowrap">⭐${n>1?' '+n:''}</span>`:''; }
+function pdRenderCobranca(p){
+  const body=document.getElementById('pdCobrancaBody'); if(!body) return;
+  if(!p){ body.innerHTML=''; return; }
+  const l=p.cobrancas||[];
+  let h=l.length?`<div style="margin-bottom:8px">`+l.slice().reverse().map(c=>`<div style="font-size:11px;padding:4px 0;border-bottom:1px solid var(--border)">
+      ⭐ <b>${fmtTxt(c.em)}</b> · ${pdEsc(c.canal)} · ${pdEsc(c.por||'')}${c.perfil?' ('+pdEsc(pdPerfilLabel(c.perfil))+')':''}${c.obs?' — <i>'+pdEsc(c.obs)+'</i>':''}</div>`).join('')+`</div>`
+    :'<div style="font-size:12px;color:var(--muted);margin-bottom:8px">Nenhuma cobrança registrada.</div>';
+  if(pdPodeCobrar()){
+    h+=`<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <select id="pdCobCanal" style="width:auto"><option value="">Canal…</option>${CANAIS_COBRANCA.map(c=>`<option value="${c}">${c}</option>`).join('')}</select>
+      <input type="text" id="pdCobObs" placeholder="Observação (o que o cliente disse)" style="flex:1;min-width:200px">
+      <button type="button" class="btn btn-primary btn-sm" onclick="pdRegistrarCobranca()">⭐ Registrar cobrança</button></div>`;
+  }
+  body.innerHTML=h;
+  const t=document.getElementById('pdCobrancaTit'); if(t) t.textContent='⭐ Cobranças do cliente'+(l.length?' ('+l.length+')':'');
+}
+window.pdRegistrarCobranca=async function(){
+  const p=_pdAtual(); if(!p||!pdPodeCobrar()) return;
+  const c={em:pdHojeStr(), por:me.nome||'', perfil:me.perfil||'', canal:document.getElementById('pdCobCanal').value, obs:(document.getElementById('pdCobObs').value||'').trim()};
+  const bq=cobrancaInvalida(c); if(bq){ toast(bq,'err'); return; }
+  try{
+    const np=await pdSave(p.id,{cobrancas:[...(p.cobrancas||[]),c]},'⭐ Cobrança registrada ('+c.canal+')',c.obs);
+    toast('Cobrança registrada.'); pdRenderCobranca(np); pdRefreshLeve(np);
+  }catch(e){ console.error(e); toast('Erro ao registrar a cobrança.','err'); }
+};
+// Despacho para cancelamento: o Gerente efetiva ou devolve ao Analista.
+function pdRenderDespacho(p){
+  const box=document.getElementById('pdDespachoBox'); if(!box) return;
+  const a=document.getElementById('pdAcaoAnalista').value;
+  if(a!==ACAO_DESPACHO_CANC){ box.style.display='none'; box.innerHTML=''; return; }
+  const salvo=!!p && p.acaoAnalista===ACAO_DESPACHO_CANC;
+  const g=gerenteDoMunicipio(salvo?p.municipio:document.getElementById('pdMunicipio').value);
+  const ger=pdEhGerente();
+  const cd=(salvo&&p.cancelamentoDespacho)||{};
+  let h;
+  if(!salvo){
+    h=`<div style="background:rgba(59,130,246,.08);border:1px solid rgba(59,130,246,.4);border-radius:8px;padding:8px 10px;font-size:12px">ℹ️ Ao salvar, o pedido vai para a fila do <b>Gerente da região${g?' ('+pdEsc(g)+')':''}</b>, que efetiva o cancelamento ou devolve ao Analista.</div>`;
+  } else if(cd.efetivadoEm){
+    h=`<div style="background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.45);border-radius:8px;padding:8px 10px;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span style="color:#EF4444;font-weight:700">⛔ Cancelamento efetivado em ${fmtTxt(cd.efetivadoEm)}${cd.efetivadoPor?' por '+pdEsc(cd.efetivadoPor):''}</span>
+      ${ger?`<button type="button" class="btn btn-secondary btn-sm" style="margin-left:auto" onclick="pdDespachoAcao('desfazer')">Desfazer efetivação</button>`:''}</div>`;
+  } else {
+    h=`<div style="background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.5);border-radius:8px;padding:8px 10px;font-size:12px">
+      <div style="color:#F59E0B">⏳ <b>Despachado para cancelamento</b>${cd.despachadoEm?' em '+fmtTxt(cd.despachadoEm):''}${cd.despachadoPor?' por '+pdEsc(cd.despachadoPor):''} — aguardando o Gerente${g?' ('+pdEsc(g)+')':''} efetivar.</div>
+      ${ger?`<div style="margin-top:8px"><input type="text" id="pdDespachoObs" placeholder="Observação do Gerente (obrigatória para devolver ao Analista)" style="width:100%">
+        <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
+          <button type="button" class="btn btn-primary btn-sm" onclick="pdDespachoAcao('efetivar')">Efetivar cancelamento</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="pdDespachoAcao('devolver')">Devolver ao Analista</button></div></div>`:''}
+    </div>`;
+  }
+  box.innerHTML=h; box.style.display='';
+}
+window.pdDespachoAcao=async function(acao){
+  const p=_pdAtual(); if(!p||!pdEhGerente()||p.acaoAnalista!==ACAO_DESPACHO_CANC) return;
+  const obs=(document.getElementById('pdDespachoObs')?.value||'').trim();
+  const cd={...(p.cancelamentoDespacho||{})}; const h=pdHojeStr();
+  let changes, ev, det='';
+  if(acao==='efetivar'){
+    if(!confirm('Efetivar o cancelamento do pedido '+(p.nota||'')+'? O pedido será encerrado.')) return;
+    changes={cancelamentoDespacho:{...cd,efetivadoEm:h,efetivadoPor:me.nome||'',obsGerente:obs||null}};
+    ev='Cancelamento efetivado pelo Gerente'; det=(p.motivoCancelamento||'')+(obs?' · '+obs:'');
+  } else if(acao==='devolver'){
+    if(!obs){ toast('Escreva na observação por que o pedido volta para o Analista.','err'); return; }
+    changes={acaoAnalista:'', dataAcaoAnalista:null, motivoCancelamento:null,
+      cancelamentoDespacho:{...cd,devolvidoEm:h,devolvidoPor:me.nome||'',obsGerente:obs}};
+    ev='Despacho para cancelamento devolvido ao Analista'; det=obs;
+  } else if(acao==='desfazer'){
+    if(!confirm('Desfazer a efetivação do cancelamento? O pedido volta para a fila do Gerente.')) return;
+    changes={cancelamentoDespacho:{...cd,efetivadoEm:null,efetivadoPor:null}};
+    ev='Efetivação do cancelamento desfeita';
+  } else return;
+  try{
+    const np=await pdSave(p.id,changes,ev,det);
+    if(acao==='devolver'){ toast('Pedido devolvido ao Analista.'); window.openPedidoModal(p.id); return; }
+    toast(acao==='efetivar'?'Cancelamento efetivado.':'Efetivação desfeita.');
+    pdRenderDespacho(np); pdRefreshLeve(np);
+  }catch(e){ console.error(e); toast('Erro ao registrar.','err'); }
+};
+// Medida 145: aviso + registro de que foi lançada no SAP (Analista ou Gerente).
+function pdRenderMedida145(p){
+  const box=document.getElementById('pdMedida145Box'); if(!box) return;
+  const a=document.getElementById('pdAcaoAnalista').value;
+  if(!ACOES_ABERTURA_OBRA.includes(a)){ box.style.display='none'; box.innerHTML=''; return; }
+  const ed=podeGerenciarPedidos();
+  const salvo=!!p && p.acaoAnalista===a;
+  const m=(salvo&&p.medida145)||{};
+  let h;
+  if(!salvo){
+    h=`<div style="background:rgba(59,130,246,.08);border:1px solid rgba(59,130,246,.4);border-radius:8px;padding:8px 10px;font-size:12px">ℹ️ Este pedido segue direto como obra ODI. Depois de salvar, lance a <b>Medida 145</b> no SAP e registre aqui.</div>`;
+  } else if(m.lancadaEm){
+    h=`<div style="background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.4);border-radius:8px;padding:8px 10px;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span style="color:#22C55E;font-weight:700">✅ Medida 145 lançada no SAP em ${fmtTxt(m.lancadaEm)}${m.lancadaPor?' por '+pdEsc(m.lancadaPor):''}</span>
+      ${ed?`<button type="button" class="btn btn-secondary btn-sm" style="margin-left:auto" onclick="pdMedida145('desfazer')">Desfazer</button>`:''}</div>`;
+  } else {
+    h=`<div style="background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.5);border-radius:8px;padding:8px 10px;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span style="color:#F59E0B">⚠️ <b>Imputar a Medida 145 no SAP</b> para este pedido.</span>
+      ${ed?`<button type="button" class="btn btn-primary btn-sm" style="margin-left:auto" onclick="pdMedida145('lancar')">Medida 145 lançada no SAP</button>`:''}</div>`;
+  }
+  box.innerHTML=h; box.style.display='';
+}
+window.pdMedida145=async function(acao){
+  const p=_pdAtual(); if(!p||!podeGerenciarPedidos()||!pedidoEhAberturaObra(p)) return;
+  if(acao==='desfazer' && !confirm('Desfazer o registro da Medida 145? O aviso volta para a fila do Analista.')) return;
+  const val=acao==='lancar'?{lancadaEm:pdHojeStr(),lancadaPor:me.nome||''}:{lancadaEm:null,lancadaPor:null};
+  try{
+    const np=await pdSave(p.id,{medida145:val}, acao==='lancar'?'Medida 145 lançada no SAP':'Registro da Medida 145 desfeito');
+    pdRenderMedida145(np); pdRefreshLeve(np);
+  }catch(e){ console.error(e); toast('Erro ao registrar a Medida 145.','err'); }
 };
 
 function renderMedida34Status(p){
@@ -12272,7 +12548,7 @@ window.removeDocFromTemplate=async function(idx){
 // ── Parâmetros (prazos de referência + justificativas de 2º ponto) ──
 window.pdAbrirParams=function(){
   document.getElementById('prmPrazoProjetista').value=pedidosParams.prazoProjetistaDias;
-  document.getElementById('prmPrazoReanalise').value=pedidosParams.prazoReanaliseDias;
+  document.getElementById('prmPrazoReanalise').value=pedidosParams.prazoAnaliseDocDias;
   document.getElementById('prmPrazoAnalista').value=pedidosParams.prazoAnalistaDias;
   document.getElementById('prmFatorEstrada').value=pedidosParams.fatorEstrada;
   document.getElementById('prmMatriculaDias').value=pedidosParams.matriculaValidadeDias;
@@ -12297,7 +12573,7 @@ window.pdSalvarPrazos=async function(){
   if(!(f>=1)){ toast('O fator de estrada deve ser 1 ou maior (ex.: 1,3).','err'); return; }
   const lu=parseInt(document.getElementById('prmLvUrb').value,10), lr=parseInt(document.getElementById('prmLvRur').value,10), lm=parseInt(document.getElementById('prmLvManobra').value,10);
   if(!(lu>0)||!(lr>0)||!(lm>0)){ toast('Informe os limites de UC da Linha Viva (números maiores que zero).','err'); return; }
-  const _prm={prazoProjetistaDias:a,prazoReanaliseDias:b,prazoAnalistaDias:c,fatorEstrada:f,matriculaValidadeDias:md,lvUcUrb:lu,lvUcRur:lr,lvUcManobra:lm};
+  const _prm={prazoProjetistaDias:a,prazoAnaliseDocDias:b,prazoAnalistaDias:c,fatorEstrada:f,matriculaValidadeDias:md,lvUcUrb:lu,lvUcRur:lr,lvUcManobra:lm};
   Object.assign(pedidosParams,_prm);
   try{ await setDoc(doc(db,'config','pedidosParametros'),_prm,{merge:true}); toast('Parâmetros salvos!'); pdRenderLista(); }
   catch(e){ console.error(e); toast('Erro ao salvar prazos.','err'); }
@@ -12348,7 +12624,8 @@ window.pdArListDel=function(path,i){ const l=pdGetPath(_arDraft,path); l.splice(
 
 function pdRenderAnaliseRural(){
   const p=_pdAtual(); const body=document.getElementById('pdAnaliseRuralBody'); if(!p||!body) return;
-  const ro=!arPodeEditar(); const d=_arDraft;
+  // roT: sem permissão. Depois de concluída (#Analise1) a análise fica fechada, exceto o bloco de terceiros.
+  const roT=!arPodeEditar(); let ro=roT; const d=_arDraft;
   const m=d.matricula, s=d.solicitante, t=d.terceiros, am=d.ambiental, ds=d.desenho;
   const just=pedidosParams.justificativasPrimeiroPonto||[];
   const justOpts=[['','— selecione —'],...just.map(j=>[j,j]),['__OUTRO__','Outro (escrever)']];
@@ -12385,8 +12662,9 @@ function pdRenderAnaliseRural(){
     blocoTerc=`<div class="fg" style="max-width:340px;margin-bottom:8px"><label>Definição do Gerente: é necessária autorização de terceiros?</label>
       <select onchange="pdDefinirTerceiros(this.value)" style="width:100%"><option value="" ${!defT?'selected':''}>Não definido ainda</option><option value="sim" ${defT==='sim'?'selected':''}>Sim, é necessária</option><option value="nao" ${defT==='nao'?'selected':''}>Não é necessária</option></select></div>`+blocoTerc;
   }
+  ro = roT || !!p.analiseDocumentalConcluida;
   const concl=p.analiseDocumentalConcluida
-    ?`<span style="color:#22C55E;font-weight:700">✅ Análise documental concluída em ${fmtTxt(p.analiseDocumentalEm)}${p.analiseDocumentalPor?' por '+pdEsc(p.analiseDocumentalPor):''}</span>`
+    ?`<span style="color:#22C55E;font-weight:700">✅ #Analise1 concluída em ${fmtTxt(p.analiseDocumentalEm)}${p.analiseDocumentalPor?' por '+pdEsc(p.analiseDocumentalPor):''} · fechada</span><div style="font-size:10px;color:var(--muted)">Documento novo? Abra a próxima análise na seção 📄 Análises documentais.</div>`
     :'<span style="color:#F59E0B">⏳ Análise documental em andamento</span>';
   const clas=ds.primeiroPonto==='sim'?'1º Ponto':(ds.primeiroPonto==='nao'?'2º Ponto':null);
   body.innerHTML=`
@@ -12435,8 +12713,8 @@ function pdRenderAnaliseRural(){
       <span id="arStatusLinha">${concl}</span>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <button type="button" class="btn btn-secondary btn-sm" onclick="pdArCopiar()">📋 Copiar feedback</button>
-        ${ro?'':`<button type="button" class="btn btn-secondary btn-sm" onclick="pdArSalvar('rascunho')">💾 Salvar</button>
-        <button type="button" class="btn btn-primary btn-sm" onclick="pdArSalvar('${p.analiseDocumentalConcluida?'reabrir':'concluir'}')">${p.analiseDocumentalConcluida?'Reabrir análise':'Concluir análise documental'}</button>`}
+        ${roT?'':`${(!p.analiseDocumentalConcluida||defT==='sim')?`<button type="button" class="btn btn-secondary btn-sm" onclick="pdArSalvar('rascunho')">💾 Salvar</button>`:''}
+        ${p.analiseDocumentalConcluida?'':`<button type="button" class="btn btn-primary btn-sm" onclick="pdArSalvar('concluir')">Concluir #Analise1</button>`}`}
       </div>
     </div>`;
   pdArRefreshFeedback();
@@ -12477,11 +12755,12 @@ window.pdArSalvar=async function(modo){
   if(modo==='concluir'){
     if(pp!=='sim'&&pp!=='nao'){ toast('Responda se é possível constatar o 1º ponto (Desenho da matrícula) antes de concluir.','err'); return; }
     if(pp==='nao'&&!arJustificativaTexto(d)){ toast('Informe a justificativa do 2º ponto antes de concluir.','err'); return; }
+    if(p.analiseDocumentalConcluida){ toast('A #Analise1 já foi concluída e está fechada.','err'); return; }
     changes.analiseDocumentalConcluida=true; changes.analiseDocumentalEm=pdHojeStr(); changes.analiseDocumentalPor=me.nome;
     changes.feedbackDocumental=arFeedbackTexto({...p,...changes},arGerarFeedback({...p,...changes},d));
-    ev='Análise documental concluída';
-  } else if(modo==='reabrir'){
-    changes.analiseDocumentalConcluida=false; ev='Análise documental reaberta';
+    // #Analise1: registra a fotografia das pendências (vermelhas = pendência; amarelas = observação)
+    changes.analisesDoc=[analiseDoc1({...p,...changes}, d, pdHojeStr(), me.nome)];
+    ev='#Analise1 concluída'; det=(det?det+' · ':'')+changes.analisesDoc[0].novas.filter(i=>i.nivel==='erro').length+' pendência(s), '+changes.analisesDoc[0].novas.filter(i=>i.nivel!=='erro').length+' observação(ões)';
   } else if(modo==='terc_concluir'){
     changes.terceirosConferido=true; changes.terceirosConferidoEm=pdHojeStr(); ev='Conferência de autorização de terceiros concluída';
   } else if(modo==='terc_reabrir'){
@@ -12491,7 +12770,8 @@ window.pdArSalvar=async function(modo){
     const np=await pdSave(p.id,changes,ev,det);
     _arDraft=arMesclar(np.analiseRural); _arDirty=false;
     pdRenderAnaliseRural(); pdRefreshLeve(np);
-    toast(modo==='concluir'?'Análise documental concluída!':(modo==='rascunho'?'Análise salva.':'Atualizado.'));
+    if(modo==='concluir') pdRenderReanalise();
+    toast(modo==='concluir'?'#Analise1 concluída!':(modo==='rascunho'?'Análise salva.':'Atualizado.'));
   }catch(e){ console.error(e); toast('Erro ao salvar a análise documental.','err'); }
 };
 
@@ -12499,7 +12779,7 @@ window.pdArSalvar=async function(modo){
 //  ANÁLISE DE PROJETO (Gerente) — libera quando o projetista devolve o projeto
 // ══════════════════════════════════════════════════════
 let _apDraft=apVazio(), _apDirty=false;
-function apVazio(){ return {orgaosNecessario:'',orgaos:[],terceiros:'',reprojeto:'',reprojetoTipo:'',reprojetoDescricao:'',verificacaoCampo:'',lv:'',lvOrcada:'',lvJust:''}; }
+function apVazio(){ return {orgaosNecessario:'',orgaos:[],terceiros:'',reprojeto:'',reprojetoTipo:'',reprojetoDescricao:'',verificacaoCampo:'',campoOQueVerificar:'',lv:'',lvOrcada:'',lvJust:''}; }
 // A decisão do Gerente contraria a sugestão do sistema? (exige justificativa)
 function apLvContraria(d,c){ if(!c||!c.achou||!d.lv) return false; return (c.resultado==='obrigatorio'&&d.lv==='nao')||(c.resultado==='nao_aplicavel'&&d.lv==='sim'); }
 function apMesclar(s){ const b=Object.assign(apVazio(),s||{}); b.orgaos=Array.isArray(b.orgaos)?[...b.orgaos]:[]; return b; }
@@ -12546,6 +12826,7 @@ function pdRenderAnaliseProjeto(){
     ${d.orgaosNecessario==='sim'?F('Quais órgãos?',ORGAOS_COMPETENTES.map(o=>`<label style="display:inline-flex;gap:4px;align-items:center;margin-right:12px;font-size:12px"><input type="checkbox" style="width:auto" ${ro?'disabled':''} ${d.orgaos.includes(o)?'checked':''} onchange="pdApToggleOrgao('${o}',this.checked)">${o}</label>`).join('')):'<div></div>'}
     ${rural?F('O projeto torna necessária autorização de passagem de terceiros?',SEL('terceiros',d.terceiros,[['','—'],['nao','Não'],['sim','Sim']])):''}
     ${F('É necessário verificação em campo?',SEL('verificacaoCampo',d.verificacaoCampo,[['','—'],['nao','Não'],['sim','Sim — marcar para conferência em campo']]))}
+    ${d.verificacaoCampo==='sim'?F('O que deve ser verificado em campo? *',`<textarea rows="2" ${ro?'disabled':''} oninput="pdApSet('campoOQueVerificar',this.value,false)" style="width:100%;resize:vertical" placeholder="Ex.: conferir se há UC de terceiro próxima ao limite da matrícula; confirmar o traçado da rede pelo terreno do confrontante…">${pdEsc(d.campoOQueVerificar)}</textarea>`,true):''}
     ${F('Torna-se necessário reprojetar?',SEL('reprojeto',d.reprojeto,[['','—'],['nao','Não'],['sim','Sim']]))}
     ${d.reprojeto==='sim'?F('Qual o problema? (tipo — gera o histórico)',`<input type="text" list="dlProblemasReprojeto" value="${pdEsc(d.reprojetoTipo)}" ${ro?'disabled':''} oninput="pdApSet('reprojetoTipo',this.value,false)" placeholder="Ex: poste fora da matrícula" style="width:100%"><datalist id="dlProblemasReprojeto">${pdProblemasReprojetoConhecidos().map(x=>`<option value="${pdEsc(x)}">`).join('')}</datalist>`)
       +F('Descrição (opcional)',`<input type="text" value="${pdEsc(d.reprojetoDescricao)}" ${ro?'disabled':''} oninput="pdApSet('reprojetoDescricao',this.value,false)" style="width:100%">`):''}
@@ -12574,6 +12855,7 @@ function pdRenderAnaliseProjeto(){
       html+=`<div style="display:flex;align-items:center;gap:8px;padding:4px 0;font-size:12px;flex-wrap:wrap"><b style="min-width:60px">📍 Campo</b>
         <span>${v.realizadaEm?'<span style="color:#22C55E;font-weight:700">✅ Verificação realizada em '+fmtTxt(v.realizadaEm)+(v.realizadaPor?' por '+pdEsc(v.realizadaPor):'')+'</span>':'<span style="color:#F59E0B">⏳ aguardando verificação em campo</span>'}</span>
         </div>`;
+      html+=`<div style="font-size:12px;margin:2px 0 6px 68px;padding:6px 8px;border-left:3px solid #F59E0B;background:rgba(245,158,11,.06);white-space:pre-wrap"><b>O que verificar:</b> ${v.oQueVerificar?pdEsc(v.oQueVerificar):'<span style="color:var(--muted)">não informado</span>'}</div>`;
       if(v.realizadaEm){
         html+=`<div style="font-size:12px;margin:2px 0 6px 68px;padding:6px 8px;border-left:3px solid #22C55E;background:rgba(34,197,94,.06);white-space:pre-wrap"><b>Feedback do campo:</b> ${v.feedback?pdEsc(v.feedback):'<span style="color:var(--muted)">não registrado</span>'}</div>`;
         if(ed) html+=`<div style="margin-left:68px"><button type="button" class="btn btn-secondary btn-sm" onclick="pdCampoDesfazer()">Desfazer / corrigir</button></div>`;
@@ -12614,7 +12896,7 @@ window.pdCampoDesfazer=async function(){
   const p=_pdAtual(); if(!p||!pdEhGerente()) return;
   if(!confirm('Desfazer a confirmação da verificação em campo? O feedback registrado será apagado.')) return;
   try{
-    const np=await pdSave(p.id,{verificacaoCampo:{necessaria:true,realizadaEm:null,realizadaPor:null,feedback:''}}, 'Verificação em campo desfeita');
+    const np=await pdSave(p.id,{verificacaoCampo:{...(p.verificacaoCampo||{}),necessaria:true,realizadaEm:null,realizadaPor:null,feedback:''}}, 'Verificação em campo desfeita');
     pdRenderAnaliseProjeto(); pdArRefreshFeedback(); pdRefreshLeve(np);
   }catch(err){ console.error(err); toast('Erro ao registrar.','err'); }
 };
@@ -12633,6 +12915,7 @@ window.pdApConcluir=async function(modo){
   if(d.orgaosNecessario==='sim'&&!d.orgaos.length){ toast('Marque ao menos um órgão (IMA, DNIT ou DINFRA).','err'); return; }
   if(pedidoEhRural(p)&&!d.terceiros){ toast('Responda se é necessária autorização de passagem de terceiros.','err'); return; }
   if(!d.verificacaoCampo){ toast('Responda se é necessária verificação em campo.','err'); return; }
+  { const bq=campoVerificacaoBloqueio(d); if(bq){ toast(bq,'err'); return; } }
   if(!d.reprojeto){ toast('Responda se é necessário reprojetar.','err'); return; }
   if(d.reprojeto!=='sim'){
     if(!d.lv){ toast('Defina se a obra terá equipe de Linha Viva.','err'); return; }
@@ -12654,9 +12937,9 @@ window.pdApConcluir=async function(modo){
       const ol={}; const antigo=p.orgaosLiberacao||{};
       if(d.orgaosNecessario==='sim') d.orgaos.forEach(o=>{ ol[o]=antigo[o]||{cienteEm:null,liberadoEm:null}; });
       Object.keys(antigo).forEach(o=>{ if(!ol[o]&&antigo[o].liberadoEm) ol[o]=antigo[o]; });
-      const vc=d.verificacaoCampo==='sim'?{necessaria:true,realizadaEm:p.verificacaoCampo?.realizadaEm||null,realizadaPor:p.verificacaoCampo?.realizadaPor||null,feedback:p.verificacaoCampo?.feedback||''}:{necessaria:false};
+      const vc=d.verificacaoCampo==='sim'?{necessaria:true,oQueVerificar:(d.campoOQueVerificar||'').trim(),realizadaEm:p.verificacaoCampo?.realizadaEm||null,realizadaPor:p.verificacaoCampo?.realizadaPor||null,feedback:p.verificacaoCampo?.feedback||''}:{necessaria:false};
       changes={analiseProjeto:{...d,concluidaEm:h,concluidaPor:me.nome},validacaoGerenteOk:true,orgaosLiberacao:ol,verificacaoCampo:vc};
-      const partes=[]; if(d.orgaosNecessario==='sim') partes.push('Órgãos: '+d.orgaos.join(', ')); if(d.terceiros==='sim') partes.push('terceiros necessários'); if(d.verificacaoCampo==='sim') partes.push('verificação em campo'); partes.push('Linha Viva: '+(d.lv==='sim'?'SIM'+(d.lvOrcada==='sim'?' (orçada)':' (NÃO orçada)'):'não')+(d.lvJust?' — '+d.lvJust.trim():''));
+      const partes=[]; if(d.orgaosNecessario==='sim') partes.push('Órgãos: '+d.orgaos.join(', ')); if(d.terceiros==='sim') partes.push('terceiros necessários'); if(d.verificacaoCampo==='sim') partes.push('verificação em campo: '+(d.campoOQueVerificar||'').trim()); partes.push('Linha Viva: '+(d.lv==='sim'?'SIM'+(d.lvOrcada==='sim'?' (orçada)':' (NÃO orçada)'):'não')+(d.lvJust?' — '+d.lvJust.trim():''));
       ev='Análise de projeto concluída'; det=partes.join(' · ');
       msg=d.orgaosNecessario==='sim'?'Análise concluída. ⚠️ Lance a Medida 34 e informe o cliente (necessita liberação de órgão).':'Análise de projeto concluída!';
     }
@@ -12677,6 +12960,7 @@ function pdRenderEnquadramento(){
     ['Checklist documental concluído (ou dispensado)', checklistConcluidoOuDispensado(p)],
     ...(rural?[['Análise documental detalhada concluída',!!p.analiseDocumentalConcluida]]:[]),
     ...(terceirosNecessarios(p)?[['Conferência de autorização de terceiros concluída',!!p.terceirosConferido]]:[]),
+    ...(rural?[['Nenhuma análise documental em andamento (#Analise2 em diante)',!analiseDocAberta(p)]]:[]),
     ['Projeto entregue pelo projetista',!!p.dataRetornoProjetista&&!p.reprojetoPendente],
     ['Análise de projeto concluída pelo Gerente',!!p.validacaoGerenteOk],
   ];
@@ -12689,6 +12973,21 @@ function pdRenderEnquadramento(){
       <b>Enquadramento realizado em ${fmtTxt(p.dataEnquadramento)}</b>${p.enquadradoPor?' por '+pdEsc(p.enquadradoPor):''}${p.enquadramentoPonto?' · '+pdEsc(p.enquadramentoPonto):''}<br>
       <span style="color:${pdCorPrazo(i)};font-weight:700">${i.dentro?'✅ Dentro do prazo':'⚠️ Fora do prazo ('+i.atraso+' d)'}</span> <span style="color:var(--muted);font-size:11px">· data limite ${fmtTxt(i.limite)} · contador do prazo encerrado</span>
       ${ed?`<div style="margin-top:8px"><button type="button" class="btn btn-secondary btn-sm" onclick="pdDesfazerEnquadramento()">Desfazer enquadramento</button></div>`:''}</div>`;
+    // nova análise documental depois do enquadramento → o Gerente revisa
+    const rv=p.revisaoEnquadramento;
+    if(analiseDocAberta(p)){
+      html+=`<div style="margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(59,130,246,.45);font-size:12px">📄 ${analiseDocNome(analiseDocAberta(p))} em andamento. Quando for concluída, o enquadramento precisará ser revisado.</div>`;
+    } else if(revisaoEnquadramentoPendente(p)){
+      const l=pendenciasConsolidadas(p), er=l.filter(i=>i.nivel==='erro');
+      html+=`<div style="margin-top:8px;padding:10px;border-radius:8px;border:1px solid rgba(245,158,11,.6);background:rgba(245,158,11,.08);font-size:12px">
+        <b style="color:#F59E0B">⚠️ Revisar o enquadramento</b> — ${pdEsc(rv.motivo||'nova análise documental concluída')}.<br>
+        Situação documental agora: ${er.length?'<b style="color:#EF4444">'+er.length+' pendência(s)</b>: '+er.map(i=>pdEsc(i.texto)).join('; '):'<b style="color:#22C55E">sem pendências</b>'}${pedidoEhRural(p)&&p.classificacaoPonto?' · Classificação: <b>'+pdEsc(p.classificacaoPonto)+'</b>':''}
+        ${ed?`<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-primary btn-sm" onclick="pdRevisarEnquadramento()">Revisado — manter o enquadramento</button>
+          <span style="font-size:11px;color:var(--muted);align-self:center">Para mudar, use "Desfazer enquadramento" e registre de novo.</span></div>`:'<div style="font-size:11px;color:var(--muted);margin-top:4px">Aguardando o Gerente revisar.</div>'}
+      </div>`;
+    } else if(rv && rv.revisadoEm){
+      html+=`<div style="margin-top:6px;font-size:11px;color:var(--muted)">Enquadramento revisado em ${fmtTxt(rv.revisadoEm)}${rv.revisadoPor?' por '+pdEsc(rv.revisadoPor):''} (mantido) — ${pdEsc(rv.motivo||'')}</div>`;
+    }
   } else {
     html+=`<div style="margin-top:10px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">
       <div class="fg" style="margin:0"><label>Data do enquadramento</label><input type="date" id="pdDataEnquadramento" value="${pdHojeStr()}" ${(!ed||!ok)?'disabled':''}></div>
@@ -12704,7 +13003,7 @@ window.pdRegistrarEnquadramento=async function(){
   if(!data){ toast('Informe a data do enquadramento.','err'); return; }
   if(pedidoEhRural(p)&&!p.classificacaoPonto){ toast('O Adm_ODI ainda não definiu 1º/2º ponto (Desenho da matrícula).','err'); return; }
   try{
-    const np=await pdSave(p.id,{dataEnquadramento:data,enquadradoPor:me.nome,enquadramentoPonto:pedidoEhRural(p)?p.classificacaoPonto:null},'Enquadramento realizado','Data '+fmtTxt(data)+(p.classificacaoPonto&&pedidoEhRural(p)?' · '+p.classificacaoPonto:''));
+    const np=await pdSave(p.id,{dataEnquadramento:data,enquadradoPor:me.nome,enquadramentoPonto:pedidoEhRural(p)?p.classificacaoPonto:null,revisaoEnquadramento:null},'Enquadramento realizado','Data '+fmtTxt(data)+(p.classificacaoPonto&&pedidoEhRural(p)?' · '+p.classificacaoPonto:''));
     toast('Enquadramento registrado — prazo encerrado.');
     pdRefreshLeve(np);
   }catch(e){ console.error(e); toast('Erro ao registrar enquadramento.','err'); }
@@ -12712,52 +13011,150 @@ window.pdRegistrarEnquadramento=async function(){
 window.pdDesfazerEnquadramento=async function(){
   const p=_pdAtual(); if(!p||!pdEhGerente()) return;
   if(!confirm('Desfazer o enquadramento? O contador do prazo volta a correr.')) return;
-  try{ const np=await pdSave(p.id,{dataEnquadramento:null,enquadradoPor:null,enquadramentoPonto:null},'Enquadramento desfeito'); pdRefreshLeve(np); }
+  try{ const np=await pdSave(p.id,{dataEnquadramento:null,enquadradoPor:null,enquadramentoPonto:null,revisaoEnquadramento:null},'Enquadramento desfeito'); pdRefreshLeve(np); }
   catch(e){ console.error(e); toast('Erro ao desfazer.','err'); }
 };
+window.pdRevisarEnquadramento=async function(){
+  const p=_pdAtual(); if(!p||!pdEhGerente()||!revisaoEnquadramentoPendente(p)) return;
+  const rv=p.revisaoEnquadramento;
+  try{
+    const np=await pdSave(p.id,{revisaoEnquadramento:{...rv,pendente:false,revisadoEm:pdHojeStr(),revisadoPor:me.nome||'',resultado:'mantido'}},'Enquadramento revisado — mantido',rv.motivo||'');
+    toast('Revisão registrada — enquadramento mantido.'); pdRefreshLeve(np);
+  }catch(e){ console.error(e); toast('Erro ao registrar a revisão.','err'); }
+};
 
+// 📄 Análises documentais em rodadas (#Analise1, #Analise2…). _adDraft = rascunho da análise em andamento.
+let _adDraft=null, _adDirty=false;
+function pdPodeAbrirAnaliseDoc(){ return !!me && ['analista','gerente','estagiario','adm_odi'].includes(me.perfil); }
+function pdAdItemHtml(i){
+  const er=i.nivel==='erro';
+  return `<span style="color:${er?'#EF4444':'#F59E0B'}">${er?'✖':'⚠'}</span> ${pdEsc(i.texto)}${er?'':' <span style="font-size:10px;color:var(--muted)">(observação)</span>'}`;
+}
 function pdRenderReanalise(){
   const p=_pdAtual(); const body=document.getElementById('pdReanaliseBody'); if(!p||!body) return;
-  const lista=p.reanalises||[]; const aberta=reanaliseAberta(p);
-  let html=lista.length?`<div style="margin-bottom:8px">`+lista.map(r=>`<div style="font-size:11px;padding:4px 0;border-bottom:1px solid var(--border)">
-      <b>#${r.n}</b> · aberta em ${fmtTxt(r.abertaEm)} por ${pdEsc(r.abertaPor)} · prazo ${fmtTxt(reanalisePrazo(r))} — <i>${pdEsc(r.motivo)}</i><br>
-      ${r.concluidaEm?`<span style="color:#22C55E">✅ concluída em ${fmtTxt(r.concluidaEm)} por ${pdEsc(r.concluidaPor||'')}${r.resultado?' — '+pdEsc(r.resultado):''}</span>`:'<span style="color:#3B82F6;font-weight:700">🔄 em andamento</span>'}</div>`).join('')+`</div>`:'';
-  const podeConcluir=arPodeEditar();
+  if(!pedidoTemAnaliseDocumental(p)){
+    body.innerHTML=`<div style="font-size:12px;color:var(--muted)"><b>#Analise1 — não se aplica.</b> Este tipo de solicitação não tem análise documental detalhada; os documentos são conferidos pelo checklist.</div>`;
+    return;
+  }
+  const lista=analisesDocumentais(p); const aberta=analiseDocAberta(p);
+  const podeRealizar=arPodeEditar();
+  if(aberta && (!_adDraft || _adDraft.n!==aberta.n)){ _adDraft=pdClone(aberta); _adDirty=false; }
+  if(!aberta){ _adDraft=null; _adDirty=false; }
+  let html='';
+  if(!lista.length){
+    html+=`<div style="font-size:12px;color:var(--muted)">A #Analise1 é a análise detalhada da Ligação nova Rural (seção ② acima). Ela aparece aqui quando for concluída.</div>`;
+  }
+  // análises fechadas
+  lista.filter(a=>a.concluidaEm).forEach(a=>{
+    const pend=a.itens||[], nov=a.novas||[];
+    html+=`<details style="border:1px solid var(--border);border-radius:8px;padding:6px 10px;margin-bottom:8px">
+      <summary style="cursor:pointer;font-size:12px"><b>${analiseDocNome(a)}</b> · <span style="color:#22C55E;font-weight:700">FECHADA</span> · concluída ${fmtTxt(a.concluidaEm)}${a.concluidaPor?' por '+pdEsc(a.concluidaPor):''}</summary>
+      <div style="font-size:11px;color:var(--muted);margin:4px 0">Aberta ${fmtTxt(a.abertaEm)}${a.abertaPor?' por '+pdEsc(a.abertaPor):''}${a.n>1?' · prazo '+fmtTxt(prazoAnaliseDoc(a)):''}${a.motivo?' · Motivo: <i>'+pdEsc(a.motivo)+'</i>':''}${a.legado?' · (registrada a partir da análise já concluída)':''}</div>
+      ${pend.length?'<div style="font-size:11px;font-weight:700;margin-top:4px">Pendências revisadas:</div>'+pend.map(i=>`<div style="font-size:12px;padding:2px 0">${pdAdItemHtml(i)} → ${i.situacao==='resolvido'?'<b style="color:#22C55E">Resolvido</b>':'<b style="color:#EF4444">Continua pendente</b>'}${i.obs?' — <i>'+pdEsc(i.obs)+'</i>':''}</div>`).join(''):''}
+      <div style="font-size:11px;font-weight:700;margin-top:4px">${a.n===1?'Pendências encontradas':'Novas pendências encontradas'} (${nov.length}):</div>
+      ${nov.length?nov.map(i=>`<div style="font-size:12px;padding:2px 0">${pdAdItemHtml(i)}</div>`).join(''):'<div style="font-size:12px;color:var(--muted)">Nenhuma.</div>'}
+    </details>`;
+  });
+  // análise em andamento
   if(aberta){
-    html+=`<div class="fg"><label>Resultado da reanálise (o que foi resolvido / o que continua pendente)</label><textarea id="pdReanaliseResultado" rows="2" style="width:100%;resize:vertical" ${podeConcluir?'':'disabled'}></textarea></div>
-      ${podeConcluir?`<button type="button" class="btn btn-primary btn-sm" onclick="pdConcluirReanalise()">Concluir reanálise</button>`:'<span style="font-size:11px;color:var(--muted)">A reanálise é concluída por Adm_ODI, Estagiário ou Gerente.</span>'}
-      <div style="font-size:10px;color:var(--muted);margin-top:6px">Confira de novo o checklist${pedidoEhRural(p)?' e a análise documental detalhada':''} acima e conclua aqui quando terminar.</div>`;
-  } else if(podeAbrirReanalise(p)){
-    html+=`<div class="fg"><label>Motivo (qual documento/informação chegou ou o que precisa ser reconferido)</label><textarea id="pdReanaliseMotivo" rows="2" style="width:100%;resize:vertical"></textarea></div>
-      <button type="button" class="btn btn-secondary btn-sm" onclick="pdAbrirReanalise()">🔄 Enviar para reanálise documental</button>
-      <div style="font-size:10px;color:var(--muted);margin-top:6px">Entra na fila geral de reanálise e ganha um novo prazo de ${pedidosParams.prazoReanaliseDias} dias.</div>`;
-  } else {
-    html+=`<div style="font-size:12px;color:var(--muted)">Disponível depois que a 1ª análise documental estiver consolidada (checklist concluído${pedidoEhRural(p)?' ou análise documental concluída':''}).</div>`;
+    const d=_adDraft, lim=prazoAnaliseDoc(aberta), dias=lim?diff(pdHojeStr(),lim):null, ro=!podeRealizar;
+    html+=`<div style="border:1px solid #3B82F6;border-radius:8px;padding:10px;margin-bottom:8px">
+      <div style="font-size:12px"><b>${analiseDocNome(aberta)}</b> · <span style="color:#3B82F6;font-weight:700">EM ANDAMENTO</span></div>
+      <div style="font-size:11px;color:var(--muted);margin:2px 0 8px">Aberta ${fmtTxt(aberta.abertaEm)}${aberta.abertaPor?' por '+pdEsc(aberta.abertaPor):''} · Responsável: Adm_ODI / Estagiário · Prazo: até ${fmtTxt(lim)} ${dias!=null?(dias<0?'<b style="color:#EF4444">(vencido há '+Math.abs(dias)+' d)</b>':'(faltam '+dias+' d)'):''}<br>Motivo: <i>${pdEsc(aberta.motivo)}</i></div>
+      <div style="font-size:11px;font-weight:700">Pendências da ${analiseDocNome({n:aberta.n-1})}:</div>
+      ${(d.itens||[]).length?d.itens.map((i,ix)=>`<div style="display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--border)">
+        <div style="flex:1;min-width:220px;font-size:12px">${pdAdItemHtml(i)}</div>
+        <div style="display:flex;flex-direction:column;gap:2px;font-size:12px;min-width:220px">
+          <label style="display:flex;gap:4px;align-items:center"><input type="radio" name="adSit${ix}" style="width:auto" ${ro?'disabled':''} ${i.situacao==='resolvido'?'checked':''} onchange="pdAdSet(${ix},'situacao','resolvido')"> Resolvido</label>
+          <label style="display:flex;gap:4px;align-items:center"><input type="radio" name="adSit${ix}" style="width:auto" ${ro?'disabled':''} ${i.situacao==='pendente'?'checked':''} onchange="pdAdSet(${ix},'situacao','pendente')"> Continua pendente</label>
+          <input type="text" placeholder="Obs. (opcional)" value="${pdEsc(i.obs)}" ${ro?'disabled':''} oninput="pdAdSet(${ix},'obs',this.value)" style="width:100%">
+        </div></div>`).join(''):'<div style="font-size:12px;color:var(--muted)">A análise anterior não deixou pendências.</div>'}
+      <div style="font-size:11px;font-weight:700;margin-top:8px">Nova pendência encontrada nesta análise (opcional):</div>
+      ${(d.novas||[]).map((i,ix)=>`<div style="font-size:12px;padding:2px 0;display:flex;gap:6px;align-items:center">${pdAdItemHtml(i)}${ro?'':`<button type="button" class="btn btn-danger btn-sm" onclick="pdAdNovaDel(${ix})">🗑️</button>`}</div>`).join('')}
+      ${ro?'':`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+        <input type="text" id="pdAdNovaTxt" placeholder="Descreva a pendência" style="flex:1;min-width:200px">
+        <select id="pdAdNovaNivel" style="width:auto"><option value="erro">Pendência</option><option value="obs">Observação</option></select>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="pdAdNovaAdd()">+ Adicionar</button></div>`}
+      ${ro?'<div style="font-size:11px;color:var(--muted);margin-top:8px">A análise é realizada por Adm_ODI, Estagiário ou Gerente.</div>':`<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="pdAdSalvar(false)">💾 Salvar rascunho</button>
+        <button type="button" class="btn btn-primary btn-sm" onclick="pdAdSalvar(true)">Concluir ${analiseDocNome(aberta)}</button></div>`}
+    </div>`;
+  }
+  // situação consolidada (alimenta o feedback ao cliente e o enquadramento)
+  const u=ultimaAnaliseDocConcluida(p);
+  if(u){
+    const l=pendenciasConsolidadas(p), er=l.filter(i=>i.nivel==='erro'), ob=l.filter(i=>i.nivel!=='erro');
+    html+=`<div style="margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--surface2)">
+      <div style="font-size:11px;font-weight:800;margin-bottom:4px">Situação consolidada (após a ${analiseDocNome(u)})</div>
+      ${!l.length?'<div style="font-size:12px;color:#22C55E;font-weight:700">✅ Sem pendências documentais.</div>':''}
+      ${er.length?'<div style="font-size:12px;color:#EF4444;font-weight:700">'+er.length+' pendência(s) em aberto:</div>'+er.map(i=>`<div style="font-size:12px;padding:1px 0">${pdAdItemHtml(i)}</div>`).join(''):''}
+      ${ob.length?'<div style="font-size:12px;color:#F59E0B;font-weight:700;margin-top:4px">'+ob.length+' observação(ões):</div>'+ob.map(i=>`<div style="font-size:12px;padding:1px 0">${pdAdItemHtml(i)}</div>`).join(''):''}
+      <button type="button" class="btn btn-secondary btn-sm" style="margin-top:6px" onclick="pdAdCopiar()">📋 Copiar texto para o cliente</button>
+    </div>`;
+  }
+  // abrir a próxima análise
+  if(podeAbrirNovaAnaliseDoc(p) && pdPodeAbrirAnaliseDoc()){
+    const prox=lista.length+1;
+    html+=`<div style="margin-top:10px"><div class="fg"><label>Abrir a #Analise${prox} — motivo (qual documento chegou ou o que precisa ser reconferido) *</label><textarea id="pdReanaliseMotivo" rows="2" style="width:100%;resize:vertical"></textarea></div>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="pdAbrirReanalise()">📄 Abrir #Analise${prox}</button>
+      <div style="font-size:10px;color:var(--muted);margin-top:4px">Vai para a fila do Adm_ODI / Estagiário com prazo de ${pedidosParams.prazoAnaliseDocDias||20} dias a partir de hoje.${p.dataEnquadramento?' O pedido já foi enquadrado: ao concluir a análise, o Gerente precisará revisar o enquadramento.':''}</div></div>`;
+  } else if(aberta){
+    html+=`<div style="font-size:11px;color:var(--muted);margin-top:6px">Enquanto a ${analiseDocNome(aberta)} estiver aberta não dá para abrir a próxima.</div>`;
   }
   body.innerHTML=html;
 }
+window.pdAdSet=function(ix,k,v){ if(!_adDraft||!_adDraft.itens[ix]) return; _adDraft.itens[ix][k]=v; _adDirty=true; };
+window.pdAdNovaAdd=function(){
+  if(!_adDraft) return;
+  const t=(document.getElementById('pdAdNovaTxt').value||'').trim(); if(!t){ toast('Descreva a pendência.','err'); return; }
+  const nivel=document.getElementById('pdAdNovaNivel').value==='obs'?'obs':'erro';
+  _adDraft.novas=[...(_adDraft.novas||[]),{id:_adDraft.n+'.'+Date.now().toString(36),texto:t,nivel,origem:_adDraft.n}];
+  _adDirty=true; pdRenderReanalise();
+};
+window.pdAdNovaDel=function(ix){ if(!_adDraft) return; _adDraft.novas.splice(ix,1); _adDirty=true; pdRenderReanalise(); };
 window.pdAbrirReanalise=async function(){
-  const p=_pdAtual(); if(!p) return;
-  const motivo=(document.getElementById('pdReanaliseMotivo').value||'').trim();
-  if(!motivo){ toast('Informe o motivo da reanálise.','err'); return; }
-  const n=(p.reanalises||[]).length+1;
-  const r={n,abertaEm:pdHojeStr(),abertaPor:me.nome,motivo,prazoDias:pedidosParams.prazoReanaliseDias,concluidaEm:null};
+  const p=_pdAtual(); if(!p||!pdPodeAbrirAnaliseDoc()) return;
+  const motivo=(document.getElementById('pdReanaliseMotivo')?.value||'').trim();
+  const bq=bloqueioAbrirAnaliseDoc(p,motivo); if(bq){ toast(bq,'err'); return; }
+  const nova=novaAnaliseDoc(p,motivo,me.nome||'',pdHojeStr(),pedidosParams.prazoAnaliseDocDias||20);
+  const lista=[...analisesDocumentais(p), nova];   // pedido antigo: grava também a #Analise1 montada na hora
   try{
-    const np=await pdSave(p.id,{reanalises:[...(p.reanalises||[]),r]},'Reanálise #'+n+' aberta',motivo);
-    toast('Pedido enviado para reanálise — prazo até '+fmtTxt(reanalisePrazo(r))+'.');
+    const np=await pdSave(p.id,{analisesDoc:lista}, analiseDocNome(nova)+' aberta', motivo+' · prazo até '+fmtTxt(prazoAnaliseDoc(nova)));
+    _adDraft=null; _adDirty=false;
+    toast(analiseDocNome(nova)+' aberta — prazo até '+fmtTxt(prazoAnaliseDoc(nova))+'.');
     pdRenderReanalise(); pdRefreshLeve(np);
-  }catch(e){ console.error(e); toast('Erro ao abrir reanálise.','err'); }
+  }catch(e){ console.error(e); toast('Erro ao abrir a análise.','err'); }
 };
-window.pdConcluirReanalise=async function(){
-  const p=_pdAtual(); if(!p) return; const a=reanaliseAberta(p); if(!a) return;
-  const resultado=(document.getElementById('pdReanaliseResultado').value||'').trim();
-  const lista=(p.reanalises||[]).map(r=>r.n===a.n?{...r,concluidaEm:pdHojeStr(),concluidaPor:me.nome,resultado}:r);
+window.pdAdSalvar=async function(concluir){
+  const p=_pdAtual(); if(!p||!arPodeEditar()||!_adDraft) return;
+  const aberta=analiseDocAberta(p);
+  if(!aberta||aberta.n!==_adDraft.n){ toast('A análise mudou enquanto você editava — feche e abra o pedido de novo.','err'); return; }
+  const d=pdClone(_adDraft); d.itens=(d.itens||[]).map(i=>({...i,obs:String(i.obs||'').trim()}));
+  if(concluir){
+    const bq=bloqueioConcluirAnaliseDoc(d); if(bq){ toast(bq,'err'); return; }
+    d.concluidaEm=pdHojeStr(); d.concluidaPor=me.nome||'';
+  }
+  const lista=analisesDocumentais(p).map(a=>a.n===d.n?d:a);
+  const changes={analisesDoc:lista};
+  let ev=null, det='';
+  if(concluir){
+    changes.feedbackDocumental=feedbackConsolidadoTexto({...p,analisesDoc:lista});
+    const res=d.itens.filter(i=>i.situacao==='resolvido').length;
+    ev=analiseDocNome(d)+' concluída'; det=res+' resolvida(s), '+(d.itens.length-res)+' continua(m) pendente(s), '+(d.novas||[]).length+' nova(s)';
+    if(p.dataEnquadramento) changes.revisaoEnquadramento={pendente:true, motivo:analiseDocNome(d)+' concluída em '+fmtTxt(d.concluidaEm), desde:d.concluidaEm};
+  }
   try{
-    const np=await pdSave(p.id,{reanalises:lista},'Reanálise #'+a.n+' concluída',resultado);
-    toast('Reanálise concluída.'); pdRenderReanalise(); pdRefreshLeve(np);
-  }catch(e){ console.error(e); toast('Erro ao concluir reanálise.','err'); }
+    const np=await pdSave(p.id,changes,ev,det);
+    _adDirty=false; if(concluir) _adDraft=null;
+    pdRenderReanalise(); pdRefreshLeve(np);
+    toast(concluir?ev+(changes.revisaoEnquadramento?' — o Gerente vai revisar o enquadramento.':'.'):'Rascunho salvo.');
+  }catch(e){ console.error(e); toast('Erro ao salvar a análise.','err'); }
 };
-
+window.pdAdCopiar=async function(){
+  const p=_pdAtual(); if(!p) return; const t=feedbackConsolidadoTexto(p); if(!t) return;
+  try{ await navigator.clipboard.writeText(t); toast('Texto copiado!'); }
+  catch(e){ prompt('Copie o texto abaixo:',t); }
+};
 function pdRenderTimeline(){
   const p=_pdAtual(); const body=document.getElementById('pdTimelineBody'); if(!p||!body) return;
   const tl=[...(p.timeline||[])].sort((a,b)=>(b.ts||'').localeCompare(a.ts||''));
@@ -12787,6 +13184,9 @@ function pdRenderSecoes(p){
   show('pdSecReanalise', enviado);
   show('pdSecTimeline', !!p);
   pdRenderSituacao(p);
+  pdRenderMedida145(p);
+  pdRenderDespacho(p);
+  show('pdSecCobranca', !!p); pdRenderCobranca(p);
   if(!p) return;
   if(enviado){
     if(pedidoEhRural(p)){ _arDraft=arMesclar(p.analiseRural); _arDirty=false; pdRenderAnaliseRural(); }
@@ -12802,12 +13202,13 @@ function pdRenderSecoes(p){
 // ══════════════════════════════════════════════════════
 window.openPedidoModal=function(id){
   const isEdit=!!id;
+  _adDraft=null; _adDirty=false;   // rascunho da análise documental em andamento (é recarregado do pedido)
   document.getElementById('pedidoId').value=id||'';
   document.getElementById('pedidoModalTit').textContent=isEdit?'Pedido':'Novo Pedido';
   // O modal de OBRA esconde todas as ".modal-section" da página ao abrir (inclusive as deste modal).
   // Reexibe aqui as seções fixas do pedido (identificação e ação do analista).
   document.querySelectorAll('#ovPedido .modal-section:not([id])').forEach(el=>{ el.style.display=''; });
-  ['pdNota','pdTipoSolicitacao','pdDataAbertura','pdMunicipio','pdAcaoAnalista','pdProjetista','pdDataEncaminhamento','pdMotivoCancelamento','pdEquipRef','pdEscopoProjeto'].forEach(i=>{ document.getElementById(i).value=''; });
+  ['pdNota','pdTipoSolicitacao','pdDataAbertura','pdMunicipio','pdMatriculaApresentada','pdAcaoAnalista','pdProjetista','pdDataEncaminhamento','pdMotivoCancelamento','pdEquipRef','pdEscopoProjeto'].forEach(i=>{ document.getElementById(i).value=''; });
   document.getElementById('pdFlagOrgaoPublico').checked=false;
   const medidaSec=document.getElementById('pedidoMedida34Wrap');
   const checklistSec=document.getElementById('pedidoChecklistWrap');
@@ -12820,6 +13221,7 @@ window.openPedidoModal=function(id){
       document.getElementById('pdDataAbertura').value=p.dataAberturaPedido||'';
       document.getElementById('pdMunicipio').value=p.municipio||'';
       document.getElementById('pdFlagOrgaoPublico').checked=!!p.flagOrgaoPublico;
+      document.getElementById('pdMatriculaApresentada').value=p.matriculaApresentada||'';
       document.getElementById('pdAcaoAnalista').value=p.acaoAnalista||'';
       document.getElementById('pdProjetista').value=p.projetista||'';
       document.getElementById('pdDataEncaminhamento').value=p.dataEncaminhamentoProjetista||'';
@@ -12873,8 +13275,8 @@ window.openPedidoModal=function(id){
 };
 window.closePedidoModal=function(force){
   if(force!==true && _pdMelhPend && !document.getElementById('pedidoId').value) _pdMelhPend=null;   // desistiu do pedido de melhoria
-  if(force!==true && (_arDirty||_apDirty||_paDirty) && !confirm('Há alterações não salvas na análise. Fechar mesmo assim?')) return;
-  _arDirty=false; _apDirty=false; _paDirty=false;
+  if(force!==true && (_arDirty||_apDirty||_paDirty||_adDirty) && !confirm('Há alterações não salvas na análise. Fechar mesmo assim?')) return;
+  _arDirty=false; _apDirty=false; _paDirty=false; _adDirty=false; _adDraft=null;
   document.getElementById('ovPedido').classList.remove('open');
 };
 window.deletePedido=async function(){
@@ -12899,6 +13301,7 @@ window.savePedido=async function(){
     const acaoAnalista=document.getElementById('pdAcaoAnalista').value;
     if(!nota||!tipoSolicitacao||!dataAberturaPedido||!municipio){ toast('Preencha todos os campos obrigatórios.','err'); return; }
     if(acaoAnalista==='Cancelado' && !document.getElementById('pdMotivoCancelamento').value.trim()){ toast('Informe o motivo do cancelamento.','err'); return; }
+    { const bq=bloqueioAcaoCancelamento(id?pedidos.find(x=>x.id===id):null, acaoAnalista, document.getElementById('pdMotivoCancelamento').value); if(bq){ toast(bq,'err'); return; } }
     if(acaoAnalista==='Enviado para Projeto' && (!document.getElementById('pdProjetista').value||!document.getElementById('pdDataEncaminhamento').value)){
       toast('Informe o projetista e a data de encaminhamento.','err'); return;
     }
@@ -12908,12 +13311,21 @@ window.savePedido=async function(){
     if(acaoAnalista==='Enviado para Projeto' && !escopoProjeto){ toast('Descreva o escopo do projeto (o que deve ser projetado).','err'); return; }
     const cfg=TIPOS_SOLICITACAO[tipoSolicitacao];
     const existente=id?(pedidos.find(x=>x.id===id)||{}):{};
+    // Matrícula na triagem: bloqueia só o PRIMEIRO envio para projeto (pedidos já enviados não são travados)
+    const matriculaApresentada=pedidoExigeMatricula({tipoSolicitacao})?(document.getElementById('pdMatriculaApresentada').value||''):null;
+    if(acaoAnalista==='Enviado para Projeto' && !existente.dataEncaminhamentoProjetista){
+      const bloq=bloqueioEnvioProjetoMatricula({tipoSolicitacao, matriculaApresentada});
+      if(bloq){ toast(bloq,'err'); return; }
+    }
     const dados={
-      nota, tipoSolicitacao, tipoPedido:cfg?cfg.tipoPedido:'', dataAberturaPedido, municipio, flagOrgaoPublico, acaoAnalista,
+      nota, tipoSolicitacao, tipoPedido:cfg?cfg.tipoPedido:'', dataAberturaPedido, municipio, flagOrgaoPublico, matriculaApresentada, acaoAnalista,
       projetista: acaoAnalista==='Enviado para Projeto'?document.getElementById('pdProjetista').value:null,
       dataEncaminhamentoProjetista: acaoAnalista==='Enviado para Projeto'?document.getElementById('pdDataEncaminhamento').value:null,
-      motivoCancelamento: acaoAnalista==='Cancelado'?document.getElementById('pdMotivoCancelamento').value.trim():null,
+      motivoCancelamento: (acaoAnalista==='Cancelado'||acaoAnalista===ACAO_DESPACHO_CANC)?document.getElementById('pdMotivoCancelamento').value.trim():null,
     };
+    // novo despacho para cancelamento: registra quem despachou e zera uma efetivação anterior
+    if(acaoAnalista===ACAO_DESPACHO_CANC && (existente.acaoAnalista||'')!==ACAO_DESPACHO_CANC)
+      dados.cancelamentoDespacho={despachadoEm:pdHojeStr(),despachadoPor:me.nome||'',efetivadoEm:null,efetivadoPor:null};
     // data em que o analista definiu a ação (base do indicador dos 15 dias)
     if((existente.acaoAnalista||'')!==acaoAnalista) dados.dataAcaoAnalista=acaoAnalista?pdHojeStr():null;
     // equipamento de referência + coordenada (para estimar a distância percorrida pelo projetista)
@@ -12938,11 +13350,13 @@ window.savePedido=async function(){
     }
     if(id){
       const ev=[];
+      if((existente.matriculaApresentada||'')!==(matriculaApresentada||'')) ev.push('Matrícula apresentada: '+({sim:'Sim',nao:'Não',nao_se_aplica:'Não se aplica'}[matriculaApresentada]||'—'));
       if((existente.acaoAnalista||'')!==acaoAnalista) ev.push('Ação do analista: '+(acaoAnalista||'—'));
       if(acaoAnalista==='Enviado para Projeto' && (existente.escopoProjeto||'')!==escopoProjeto) ev.push((existente.escopoProjeto?'Escopo do projeto alterado: ':'Escopo do projeto: ')+escopoProjeto);
       if(acaoAnalista==='Enviado para Projeto' && (existente.projetista!==dados.projetista||existente.dataEncaminhamentoProjetista!==dados.dataEncaminhamentoProjetista))
         ev.push('Encaminhado ao projetista '+dados.projetista+' em '+fmtTxt(dados.dataEncaminhamentoProjetista));
       if(acaoAnalista==='Cancelado' && existente.motivoCancelamento!==dados.motivoCancelamento) ev.push('Motivo do cancelamento: '+dados.motivoCancelamento);
+      if(acaoAnalista===ACAO_DESPACHO_CANC && existente.motivoCancelamento!==dados.motivoCancelamento) ev.push('Motivo do despacho: '+dados.motivoCancelamento);
       const np=await pdSave(id,dados,ev.length?ev.join(' · '):'Dados do pedido atualizados');
       toast('Pedido atualizado!');
       // reabre o modal já com as seções liberadas (ex.: acabou de ser enviado para projeto)
@@ -12951,7 +13365,7 @@ window.savePedido=async function(){
     } else {
       const novo={...dados, status:'', criadaEm:serverTimestamp(), criadaPor:me.nome,
         medida34Analista:[], medida34Gerente:[], checklistDocumental:dados.checklistDocumental||[], checklistConcluido:false,
-        reanalises:[], reprojetos:[], escopoProjeto:dados.escopoProjeto||'', equipamentoRef:dados.equipamentoRef||null, equipLat:dados.equipLat??null, equipLon:dados.equipLon??null,
+        analisesDoc:[], reprojetos:[], escopoProjeto:dados.escopoProjeto||'', equipamentoRef:dados.equipamentoRef||null, equipLat:dados.equipLat??null, equipLon:dados.equipLon??null,
         dataAcaoAnalista:acaoAnalista?pdHojeStr():null,
         timeline:[{ts:new Date().toISOString(),usuario:me.nome||'',perfil:me.perfil||'',evento:'Pedido criado no sistema',detalhe:'Abertura em '+fmtTxt(dataAberturaPedido)+(acaoAnalista?' · Ação: '+acaoAnalista:'')}]};
       const _pendM=_pdMelhPend;
@@ -13370,7 +13784,7 @@ function pdRenderDash(){
   const paPend=env.filter(preAnalisePendente).length;
   const paT=pdMedia(env.map(p=>{ const r=p.primeiroRetornoProjetista||p.dataRetornoProjetista; return (preAnaliseFeita(p)&&r)?Math.max(0,diff(r,p.preAnalise.concluidaEm)):null; }));
   const reab=base.filter(p=>reanaliseAberta(p)); const reVenc=reab.filter(p=>reanalisePrazo(reanaliseAberta(p))<hoje).length;
-  const reT=pdMedia(base.flatMap(p=>(p.reanalises||[]).filter(r=>r.concluidaEm).map(r=>diff(r.abertaEm,r.concluidaEm))));
+  const reT=pdMedia(base.flatMap(p=>analisesDocumentais(p).filter(r=>r.n>=2&&r.concluidaEm).map(r=>diff(r.abertaEm,r.concluidaEm))));
   html+=sec('📑 Estagiário / Adm_ODI — análise documental',
     tabela(['Atividade','Responsável','Pendentes agora','Tempo médio'],[
       ['Checklist documental','Estagiário',verm(ckPend),pdFmtD(ckT)+' <span style="color:var(--muted);font-size:10px">(do envio a projeto até concluir)</span>'],
@@ -13514,7 +13928,7 @@ window.pdGerarPedidoMelhoria=function(){
   const p=_pdAtual(); if(!p||!podeGerenciarPedidos()) return;
   const sel=[...document.querySelectorAll('#pdOportBox .pdOpChk:checked')].map(c=>_pdOport.itens[+c.dataset.i]).filter(Boolean);
   if(!sel.length){ toast('Selecione ao menos uma oportunidade.','warn'); return; }
-  if((_arDirty||_apDirty||_paDirty) && !confirm('Há alterações não salvas na análise deste pedido. Continuar mesmo assim?')) return;
+  if((_arDirty||_apDirty||_paDirty||_adDirty) && !confirm('Há alterações não salvas na análise deste pedido. Continuar mesmo assim?')) return;
   _pdMelhPend={origem:{id:p.id,nota:p.nota||''},municipio:p.municipio||'',equipamentoRef:p.equipamentoRef||_pdOport.nr,loc:_pdOport.loc||{al:'',trecho:''},
     itens:sel.map(s=>({key:s.key,tipo:s.tipo,titulo:s.titulo,det:s.det,pos:s.pos||null}))};
   closePedidoModal(true);
@@ -14946,7 +15360,8 @@ function _plIdOp(key){return key.replace(/[\/\s]+/g,'_').slice(0,700);}
 function _plStatusOp(key){const d=_pl.ops&&_pl.ops.get(key);if(!d)return{base:'Planejada',txt:'Planejada'};
   if(d.decisao==='descartada')return{base:'Descartada',txt:'Descartada'+(d.motivo?` (${d.motivo})`:''),d};
   if(d.decisao==='pedido'){const pp=(typeof pedidos!=='undefined'?pedidos:[]).find(x=>x.id===d.pedidoId);
-    if(pp&&(pp.acaoAnalista==='Cancelado'||pp.acaoAnalista==='Liberado sem Obra'))return{base:'Planejada',txt:`Planejada (pedido ${pp.nota||''} ${pp.acaoAnalista==='Cancelado'?'cancelado':'liberado sem obra'})`,d};
+    const _ppCanc=!!pp&&computeStatusPedido(pp)==='Encerrado – Cancelado';   // inclui o cancelamento despachado já efetivado
+    if(pp&&(_ppCanc||pp.acaoAnalista==='Liberado sem Obra'))return{base:'Planejada',txt:`Planejada (pedido ${pp.nota||''} ${_ppCanc?'cancelado':'liberado sem obra'})`,d};
     return{base:'Em pedido',txt:`Em pedido de projeto (${d.pedidoNota||''})`,d};}
   const o=(typeof obras!=='undefined'?obras:[]).find(x=>x.id===d.obraMelhoriaId);
   if(!o)return{base:'Vinculada',txt:`Vinculada à R2 ${d.obraMelhoriaNum||''}`,d};
