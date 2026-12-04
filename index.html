@@ -822,6 +822,15 @@
   <div class="modal-section" id="secArmazenamento">
     <div class="modal-section-title">📦 Armazenamento</div>
     <div class="modal-note">Marque todos os itens abaixo antes de confirmar o armazenamento.</div>
+    <div id="confArmBox" style="margin:8px 0 10px;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface2)">
+      <div style="font-size:12px;font-weight:700;margin-bottom:4px">🗂️ Conferência dos documentos</div>
+      <div id="confArmInfo" style="font-size:12px;margin-bottom:6px"></div>
+      <div class="fg" style="margin:0"><label>Observação da conferência (o que viu, o que falta, com quem está)</label>
+        <textarea id="oConfArmObs" rows="2" style="width:100%;resize:vertical" placeholder="Ex.: Conferi a pasta — falta o contrato assinado pela empreiteira; As-Built com o fiscal."></textarea>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="btnConfArm" style="margin-top:6px" onclick="registrarConferenciaArmazenamento()">✔️ Registrar conferência de hoje</button>
+      <div style="font-size:10px;color:var(--muted);margin-top:4px">Registra que os documentos foram conferidos hoje, mesmo que ainda falte algo. Grava na hora (não precisa salvar a obra).</div>
+    </div>
     <div class="toggle-row" id="rowContratosAssinado">
       <label class="toggle"><input type="checkbox" id="oContratosAssinado" onchange="checkArmazenamentoDeps()"><span class="toggle-slider"></span></label>
       <span class="toggle-lbl">Contratos Assinados</span>
