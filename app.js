@@ -186,6 +186,37 @@ function statusOf(o){
   return 'Em Execução';
 }
 
+// ── Conferência de documentos para o armazenamento (estagiário) ──
+// o.conferenciaArmazenamento = {data:'AAAA-MM-DD', por, obs, faltando:[...]} (a última)
+// o.conferenciasArmazenamento = histórico (mais recente por último)
+const CONF_ARM_DIAS_ANTIGA = 15;   // conferência com mais de 15 dias = "conferir de novo"
+function confArmDias(o, hojeISO){
+  const c=o&&o.conferenciaArmazenamento; if(!c||!c.data||!hojeISO) return null;
+  const d=Math.round((new Date(hojeISO+'T00:00:00')-new Date(c.data+'T00:00:00'))/86400000);
+  return d>=0?d:0;
+}
+// 'nunca' | 'antiga' (mais de 15 dias) | 'recente'
+function confArmFaixa(o, hojeISO){
+  const d=confArmDias(o,hojeISO);
+  if(d===null) return 'nunca';
+  return d>CONF_ARM_DIAS_ANTIGA?'antiga':'recente';
+}
+// Documentos que faltam para o armazenamento, conforme os itens marcados.
+function docsFaltandoArmazenamento(o, isODI, precisaContr){
+  return [
+    (precisaContr && !o.contratosAssinado)?'Contratos':null,
+    (!isODI && !o.medicoesAssinadas)?'Medições':null,
+    o.projetosAsBuilt?null:'As-Built',
+    o.caixaArmazenada?null:'Caixa',
+    o.cadastroConfirmado?null:'Cadastro Genesis',
+  ].filter(Boolean);
+}
+// Registro novo de conferência (o histórico guarda as 30 últimas).
+function novaConferenciaArmazenamento(o, dados){
+  const reg={data:dados.data, por:dados.por||'', obs:String(dados.obs||'').trim(), faltando:[...(dados.faltando||[])]};
+  const hist=[...((o&&o.conferenciasArmazenamento)||[]), reg].slice(-30);
+  return {conferenciaArmazenamento:reg, conferenciasArmazenamento:hist};
+}
 // Obra concluída e sem data de fiscalização informada (independe do status atual).
 function obraConcluidaSemFiscalizacao(o){
   return !!o && !o.cancelado && !o.armazenado && !!o.conclusao && !o.fiscalizacao;
@@ -1389,6 +1420,7 @@ function renderDashEstagiario(list){
     ${kpiCard('ODI pendentes',semArmODI.length,'obras ODI','#8B5CF6')}
     ${kpiCard('Preparar (230 s/280)',prep230.length,'aguardando med.280','#3B82F6')}
     ${kpiCard('Sem Cadastro Genesis',list.filter(o=>o.medida280&&!o.armazenado&&!o.cancelado&&!o.cadastroConfirmado).length,'aguardando confirmação','#EF4444')}
+    ${kpiCard('A conferir',semArm.filter(o=>confArmFaixa(o,new Date().toISOString().split('T')[0])!=='recente').length,'nunca ou há +'+CONF_ARM_DIAS_ANTIGA+' dias','#F59E0B')}
   </div>`;
 
   // ── KPI Tempo de Armazenamento ──
@@ -1422,16 +1454,19 @@ function renderDashEstagiario(list){
   </div>`;
 
   // ── Tabela helper — obras aguardando armazenamento ──
+  // Coluna "Última conferência": data, há quantos dias, quem e a observação (passe o mouse)
+  function celConfArm(o){
+    const c=o.conferenciaArmazenamento, hj=new Date().toISOString().split('T')[0];
+    if(!c) return '<span style="font-size:10px;color:#F59E0B;font-weight:700">⚠️ Nunca conferida</span>';
+    const d=confArmDias(o,hj), antiga=confArmFaixa(o,hj)==='antiga';
+    const tip=pdEsc((c.por?'Por '+c.por+'. ':'')+((c.faltando||[]).length?'Faltava: '+c.faltando.join(', ')+'. ':'Nada faltando. ')+(c.obs||''));
+    return `<div title="${tip}" style="font-size:10px;line-height:1.3"><span style="font-weight:700;color:${antiga?'#F59E0B':'#22C55E'}">${fmtTxt(c.data)}</span> <span style="color:var(--muted)">(${d}d)</span>
+      ${c.obs?`<div style="color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📝 ${pdEsc(c.obs)}</div>`:''}</div>`;
+  }
   function tblArmazenamento(obras, isODI){
     if(!obras.length) return '<div class="empty" style="padding:16px"><div class="ico" style="font-size:18px">✅</div><p style="font-size:12px">Nenhuma obra pendente.</p></div>';
     const rows = obras.map(o=>{
-      const itens = [
-        (precisaContrato(o)&&!o.contratosAssinado)?'Contratos':null,
-        (!isODI && !o.medicoesAssinadas)?'Medições':null,
-        o.projetosAsBuilt?null:'As-Built',
-        o.caixaArmazenada?null:'Caixa',
-        o.cadastroConfirmado?null:'Cadastro Genesis',
-      ].filter(Boolean);
+      const itens = docsFaltandoArmazenamento(o, isODI, precisaContrato(o));
       const dataRef = isODI ? (o.dataAbertura||o.abertura||'—') : fmt(o.medida280);
       // Dias aguardando desde Med.280
       const diasEsp = !isODI && o.medida280 ? (()=>{
@@ -1444,12 +1479,13 @@ function renderDashEstagiario(list){
         <td>${o.fiscal||'—'}</td>
         <td>${dataRef} ${diasEsp}</td>
         <td>${itens.length?`<span class="chip chip-red">${itens.join(', ')}</span>`:'<span class="chip chip-green">Pronto p/ confirmar</span>'}</td>
+        <td>${celConfArm(o)}</td>
         <td><button class="btn btn-primary btn-sm" onclick="openObraModal('${o.id}')">Armazenar</button></td>
       </tr>`;
     }).join('');
     const col4 = isODI ? 'Abertura' : 'Med.280';
     return `<div class="tbl-wrap"><table>
-      <thead><tr><th>Nº Obra</th><th>Cidade</th><th>Fiscal</th><th>${col4}</th><th>Faltando</th><th></th></tr></thead>
+      <thead><tr><th>Nº Obra</th><th>Cidade</th><th>Fiscal</th><th>${col4}</th><th>Faltando</th><th>Última conferência</th><th></th></tr></thead>
       <tbody>${rows}</tbody>
     </table></div>`;
   }
@@ -1476,6 +1512,14 @@ function renderDashEstagiario(list){
       <option value="Caixa">⚠️ Caixa</option>
       <option value="Cadastro Genesis">⚠️ Cadastro Genesis</option>
     </select>
+    <select id="fltArmConf" onchange="applyArmFilter()"
+      style="padding:6px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font-size:12px">
+      <option value="">Conferência: todas</option>
+      <option value="nunca">⚠️ Nunca conferidas</option>
+      <option value="antiga">⚠️ Conferidas há mais de ${CONF_ARM_DIAS_ANTIGA} dias</option>
+      <option value="pendente">⚠️ Nunca ou há mais de ${CONF_ARM_DIAS_ANTIGA} dias</option>
+      <option value="recente">✅ Conferidas nos últimos ${CONF_ARM_DIAS_ANTIGA} dias</option>
+    </select>
   </div>
 
   <div class="sect-title" style="margin-bottom:6px;margin-top:8px">📦 Monitor — Obras RD para Armazenar</div>
@@ -1494,20 +1538,18 @@ function renderDashEstagiario(list){
     const q=(document.getElementById('fltArmBusca')?.value||'').toLowerCase().trim();
     const t=(document.getElementById('fltArmTipo')?.value||'');
     const doc=(document.getElementById('fltArmDoc')?.value||'');
+    const conf=(document.getElementById('fltArmConf')?.value||'');
+    const hj=new Date().toISOString().split('T')[0];
     function pendDoc(o, isODI){
       // Retorna array de docs pendentes igual ao tblArmazenamento
-      return [
-        (precisaContrato(o)&&!o.contratosAssinado)?'Contratos':null,
-        (!isODI && !o.medicoesAssinadas)?'Medições':null,
-        o.projetosAsBuilt?null:'As-Built',
-        o.caixaArmazenada?null:'Caixa',
-        o.cadastroConfirmado?null:'Cadastro Genesis',
-      ].filter(Boolean);
+      return docsFaltandoArmazenamento(o, isODI, precisaContrato(o));
     }
     function filt(arr, isODI){ return arr.filter(o=>{
       if(t==='RD' && o.tipo==='ODI') return false;
       if(t==='ODI' && o.tipo!=='ODI') return false;
       if(doc && !pendDoc(o, isODI).includes(doc)) return false;
+      if(conf){ const fx=confArmFaixa(o,hj);
+        if(conf==='pendente' ? fx==='recente' : fx!==conf) return false; }
       if(!q) return true;
       return (o.numero||'').toLowerCase().includes(q)||(o.cidade||'').toLowerCase().includes(q)||(o.fiscal||'').toLowerCase().includes(q);
     });}
@@ -2355,6 +2397,7 @@ window.openObraModal=function(obraId){
   });
   // reset oArmazenado to disabled (will be re-enabled by checkArmazenamentoDeps)
   const armEl=document.getElementById('oArmazenado'); if(armEl) armEl.disabled=true;
+  { const _ca=document.getElementById('oConfArmObs'); if(_ca) _ca.value=''; const _ci=document.getElementById('confArmInfo'); if(_ci) _ci.innerHTML=''; }
 
   // Restrições de data: passado para campos normais
   const hoje_s=hojeStr();
@@ -3042,11 +3085,51 @@ window.toggleCadastroPendencia = function(){
 };
 
 // ── ARMAZENAMENTO: habilita confirm só se todos deps marcados ─────────
+// ── Conferência dos documentos do armazenamento (estagiário) ──
+function confArmTxt(c){
+  return `<b>${fmtTxt(c.data)}</b>${c.por?' por '+pdEsc(c.por):''}${(c.faltando||[]).length?' — faltava: '+pdEsc(c.faltando.join(', ')):' — nada faltando'}${c.obs?'<div style="color:var(--muted);margin-top:2px">📝 '+pdEsc(c.obs)+'</div>':''}`;
+}
+function renderConfArmInfo(obra){
+  const el=document.getElementById('confArmInfo'); if(!el) return;
+  const box=document.getElementById('confArmBox');
+  if(box) box.style.display=obra?'':'none';
+  if(!obra){ el.innerHTML=''; return; }
+  const c=obra.conferenciaArmazenamento;
+  if(!c){ el.innerHTML='<span style="color:#F59E0B;font-weight:700">⚠️ Ainda não conferida.</span>'; return; }
+  const dias=confArmDias(obra,hojeStr()), antiga=confArmFaixa(obra,hojeStr())==='antiga';
+  const hist=(obra.conferenciasArmazenamento||[]).slice(0,-1).reverse().slice(0,5);
+  el.innerHTML=`<div style="color:${antiga?'#F59E0B':'#22C55E'};font-weight:700">${antiga?'⚠️':'✅'} Última conferência há ${dias} dia(s)${antiga?' — conferir de novo':''}</div>
+    <div>${confArmTxt(c)}</div>
+    ${hist.length?`<details style="margin-top:4px"><summary style="cursor:pointer;font-size:11px;color:var(--muted)">Conferências anteriores (${hist.length})</summary>${hist.map(h=>`<div style="font-size:11px;padding:2px 0;border-top:1px solid var(--border)">${confArmTxt(h)}</div>`).join('')}</details>`:''}`;
+}
+window.registrarConferenciaArmazenamento = async function(){
+  const obraId=document.getElementById('obraId')?.value;
+  const obra=obraId?obras.find(o=>o.id===obraId):null;
+  if(!obra){ toast('Salve a obra antes de registrar a conferência.','warn'); return; }
+  if(!['estagiario','gerente','adm_odi'].includes(me.perfil)){ toast('Somente estagiário, gerente ou adm_odi registram a conferência.','err'); return; }
+  // o que falta conforme os itens marcados agora na tela (mesmo que ainda não salvos)
+  const chk=id=>!!document.getElementById(id)?.checked;
+  const atual={...obra, contratosAssinado:chk('oContratosAssinado'), medicoesAssinadas:chk('oMedicoesAssinadas'),
+    projetosAsBuilt:chk('oProjetosAsBuilt'), caixaArmazenada:(document.getElementById('oCaixaArmazenada')?.value||'').trim()};
+  const faltando=docsFaltandoArmazenamento(atual, obra.tipo==='ODI', precisaContrato(obra));
+  const patch=novaConferenciaArmazenamento(obra,{data:hojeStr(), por:me.nome||me.email||'', obs:document.getElementById('oConfArmObs')?.value||'', faltando});
+  const btn=document.getElementById('btnConfArm'); if(btn){ btn.disabled=true; btn.textContent='Registrando…'; }
+  try{
+    await updateDoc(doc(db,'obras',obra.id), patch);
+    Object.assign(obra, patch);
+    document.getElementById('oConfArmObs').value='';
+    renderConfArmInfo(obra);
+    toast('Conferência registrada'+(faltando.length?' (faltando: '+faltando.join(', ')+').':' — nada faltando.'));
+    renderDashDebounced();
+  }catch(e){ console.error(e); toast('Erro ao registrar a conferência: '+e.message,'err'); }
+  finally{ if(btn){ btn.disabled=false; btn.textContent='✔️ Registrar conferência de hoje'; } }
+};
 window.checkArmazenamentoDeps = function(){
   const obraId = document.getElementById('obraId')?.value;
   const obra   = obraId ? obras.find(o=>o.id===obraId) : null;
   const final  = document.getElementById('oArmazenado');
   if(!final) return;
+  renderConfArmInfo(obra);
 
   // ODI obras não precisam de "Medições Assinadas" — oculta a linha
   const isODI = obra?.tipo === 'ODI';
