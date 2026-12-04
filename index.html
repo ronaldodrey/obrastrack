@@ -152,6 +152,19 @@
             </div>
           </div>
           <div class="fg">
+            <label>Fiscalizadas no período <span style="font-size:10px;color:var(--muted)">(data de Fiscalização)</span></label>
+            <div style="display:flex;gap:6px;align-items:center">
+              <input type="date" id="fFiscIni" onchange="renderObras()" placeholder="De">
+              <span style="color:var(--muted);font-size:10px">até</span>
+              <input type="date" id="fFiscFim" onchange="renderObras()" placeholder="Até">
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">
+              <button type="button" class="btn btn-secondary btn-sm" style="font-size:10px;padding:2px 8px" onclick="setFiltroFiscalizacao('este_mes')">Este mês</button>
+              <button type="button" class="btn btn-secondary btn-sm" style="font-size:10px;padding:2px 8px" onclick="setFiltroFiscalizacao('mes_passado')">Mês passado</button>
+              <button type="button" class="btn btn-secondary btn-sm" style="font-size:10px;padding:2px 8px" onclick="setFiltroFiscalizacao('ult30')">Últimos 30 dias</button>
+            </div>
+          </div>
+          <div class="fg">
             <label>Dias p/ vencer</label>
             <select id="fDiasVencer" onchange="renderObras()">
               <option value="">Qualquer</option>
@@ -1089,6 +1102,7 @@
         <input type="text" id="pdMotivoCancelamento" placeholder="Descreva o motivo">
       </div>
       <div id="pdDespachoBox" style="grid-column:1/-1;display:none"></div>
+      <div id="pdFeedbackCancBox" style="grid-column:1/-1;display:none"></div>
       <div id="pdMedida145Box" style="grid-column:1/-1;display:none"></div>
     </div>
   </div>
@@ -1106,19 +1120,9 @@
   </div>
 
   <div class="modal-section" id="pedidoChecklistWrap" style="display:none">
-    <div class="modal-section-title">② Documentos — Checklist (Estagiário) · retorno do projeto</div>
+    <div class="modal-section-title">② Documentos — Checklist (Estagiário)</div>
     <div id="checklistPendenciaWarning" style="display:none;background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);border-radius:6px;padding:8px 10px;color:#EF4444;font-size:12px;font-weight:700;margin-bottom:10px">⚠️ Pendência Documental</div>
     <div id="checklistItemsList"></div>
-    <div class="fg-grid" style="margin-top:12px">
-      <div class="fg"><label>Data de Retorno do Projetista</label><input type="date" id="pdDataRetornoProjetista"></div>
-      <div class="fg" id="fgLatLong" style="display:none">
-        <label>Latitude / Longitude do Transformador</label>
-        <div style="display:flex;gap:8px">
-          <input type="text" id="pdLatitude" placeholder="Latitude">
-          <input type="text" id="pdLongitude" placeholder="Longitude">
-        </div>
-      </div>
-    </div>
     <div class="fg" style="margin-top:8px">
       <label>Feedback do Checklist Documental (o que está faltando)</label>
       <textarea id="pdChecklistFeedback" rows="2" style="width:100%;resize:vertical"></textarea>
@@ -1134,6 +1138,20 @@
     <summary class="modal-section-title" style="cursor:pointer">② Documentos — Análise detalhada da Ligação nova Rural (Adm_ODI / Estagiário)</summary>
     <div id="pdAnaliseRuralBody" style="margin-top:8px"></div>
   </details>
+  <div class="modal-section" id="pedidoRetornoWrap" style="display:none">
+    <div class="modal-section-title">③ Projeto — Retorno do projetista</div>
+    <div class="fg-grid">
+      <div class="fg"><label>Data de Retorno do Projetista</label><input type="date" id="pdDataRetornoProjetista"></div>
+      <div class="fg" id="fgLatLong" style="display:none">
+        <label>Latitude / Longitude do Transformador</label>
+        <div style="display:flex;gap:8px">
+          <input type="text" id="pdLatitude" placeholder="Latitude">
+          <input type="text" id="pdLongitude" placeholder="Longitude">
+        </div>
+      </div>
+    </div>
+    <button type="button" class="btn btn-primary btn-sm" id="btnSalvarRetorno" style="margin-top:10px" onclick="salvarAcompanhamentoChecklist('btnSalvarRetorno')">Salvar retorno do projeto</button>
+  </div>
   <details class="modal-section pd-own-perm" id="pdSecPreAnalise" style="display:none">
     <summary class="modal-section-title" style="cursor:pointer">③ Projeto — Pré-análise do Estagiário (materiais e km de rede)</summary>
     <div id="pdPreAnaliseBody" style="margin-top:8px"></div>
@@ -1142,12 +1160,20 @@
     <summary class="modal-section-title" style="cursor:pointer">③ Projeto — Análise do Gerente</summary>
     <div id="pdAnaliseProjetoBody" style="margin-top:8px"></div>
   </details>
+  <details class="modal-section pd-own-perm" id="pdSecTerceiros" style="display:none">
+    <summary class="modal-section-title" id="pdTerceirosTit" style="cursor:pointer">④ Conferência complementar — autorização de passagem de terceiros</summary>
+    <div id="pdTerceirosBody"></div>
+  </details>
   <details class="modal-section pd-own-perm" id="pdSecEnquadramento" style="display:none">
-    <summary class="modal-section-title" style="cursor:pointer">④ Enquadramento (Gerente) — encerra a contagem do prazo</summary>
+    <summary class="modal-section-title" style="cursor:pointer">⑤ Enquadramento (Gerente) — encerra a contagem do prazo</summary>
     <div id="pdEnquadramentoBody" style="margin-top:8px"></div>
   </details>
+  <details class="modal-section pd-own-perm" id="pdSecDestino" style="display:none">
+    <summary class="modal-section-title" style="cursor:pointer">⑥ Destino do pedido — Carteira de Obras Futuras ou abrir obra</summary>
+    <div id="pdDestinoBody"></div>
+  </details>
   <details class="modal-section pd-own-perm" id="pdSecPagamento" style="display:none">
-    <summary class="modal-section-title" style="cursor:pointer">⑤ Pagamento do projeto (Analista)</summary>
+    <summary class="modal-section-title" style="cursor:pointer">⑦ Pagamento do projeto (Analista)</summary>
     <div id="pdPagamentoBody" style="margin-top:8px"></div>
   </details>
   <details class="modal-section pd-own-perm" id="pdSecReanalise" style="display:none">

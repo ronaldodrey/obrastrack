@@ -186,9 +186,20 @@ function statusOf(o){
   return 'Em Execução';
 }
 
+// Obra concluída e sem data de fiscalização informada (independe do status atual).
+function obraConcluidaSemFiscalizacao(o){
+  return !!o && !o.cancelado && !o.armazenado && !!o.conclusao && !o.fiscalizacao;
+}
 // Segundo status: pendência com regularização aguardando conf. fiscal, ou pendência ativa
 function statusSecundario(o){
   let extra = '';
+  // "Aguard. Fiscalização" fica visível até o fiscal informar a data, mesmo quando o status principal
+  // muda (ex.: "Encaminhar Cadastro Urgente" depois de 15 dias, ou medidas lançadas). Não altera o status principal.
+  if(obraConcluidaSemFiscalizacao(o)){
+    const st=statusOf(o);
+    if(st!=='Aguard. Fiscalização' && st!=='Ag. Fiscalização/Kaffa')
+      extra += '<span class="st" style="color:#EAB308;background:rgba(234,179,8,.15);border-color:#EAB30844;margin-left:4px"><span style="background:#EAB308"></span>🔍 Aguard. Fiscalização</span>';
+  }
   // Badge Loteamento para obras ODI
   if(o.tipo==='ODI' && o.descricaoODI==='Loteamento'){
     extra += '<span class="st" style="color:#D97706;background:rgba(217,119,6,.2);border-color:#D9770655;margin-left:4px;font-weight:800"><span style="background:#D97706"></span>🏘️ Loteamento</span>';
@@ -3048,12 +3059,16 @@ window.checkArmazenamentoDeps = function(){
   if(rowContr) rowContr.style.display = semContrato ? 'none' : '';
 
   // Garante elemento de mensagem de aviso junto ao checkbox
+  // A mensagem fica DEPOIS da linha do botão: dentro do <label class="toggle">, entre o checkbox e o
+  // desenho do botão, ela quebrava o visual (CSS "input:checked + .toggle-slider") e o botão parecia não marcar.
+  const rowFinal = final.closest('.toggle-row') || final.parentNode;
   let msgEl = document.getElementById('msgCadastroBlock');
+  if(msgEl && msgEl.previousElementSibling === final){ msgEl.remove(); msgEl = null; }   // posição antiga (sessão aberta antes da correção)
   if(!msgEl){
     msgEl = document.createElement('p');
     msgEl.id = 'msgCadastroBlock';
     msgEl.style.cssText = 'color:var(--yellow);font-size:12px;margin:6px 0 0;display:none';
-    final.parentNode?.insertBefore(msgEl, final.nextSibling);
+    rowFinal?.parentNode?.insertBefore(msgEl, rowFinal.nextSibling);
   }
   // Bloqueio obrigatório: Genesis precisa confirmar cadastro antes do armazenamento
   if(!obra?.cadastroConfirmado){
@@ -4594,6 +4609,8 @@ function getFiltros() {
     aberturaFim: g('fAberturaFim'),
     limiteIni:   g('fLimiteIni'),
     limiteFim:   g('fLimiteFim'),
+    fiscIni:     g('fFiscIni'),
+    fiscFim:     g('fFiscFim'),
     diasVencer:  g('fDiasVencer'),
     armazenado:  g('fArmazenado'),
     srch:        g('srch').toLowerCase(),
@@ -4636,6 +4653,7 @@ function aplicarFiltros(list) {
     if (f.aberturaFim && o.dataAbertura && o.dataAbertura > f.aberturaFim) return false;
     if (f.limiteIni && o.dataLimite && o.dataLimite < f.limiteIni) return false;
     if (f.limiteFim && o.dataLimite && o.dataLimite > f.limiteFim) return false;
+    if ((f.fiscIni || f.fiscFim) && !obraFiscalizadaNoPeriodo(o, f.fiscIni, f.fiscFim)) return false;
     if (f.diasVencer && o.dataLimite && !o.conclusao) {
       const dias = diasRestantes(o.dataLimite);
       if (f.diasVencer === 'vencida' && dias >= 0) return false;
@@ -4650,13 +4668,40 @@ function aplicarFiltros(list) {
 function contarFiltrosAtivos() {
   const f = getFiltros();
   return [f.status,f.tipo,f.empreiteira,f.fiscal,f.cidade,f.pendencia,
-          f.aberturaIni,f.aberturaFim,f.limiteIni,f.limiteFim,f.diasVencer,f.armazenado]
+          f.aberturaIni,f.aberturaFim,f.limiteIni,f.limiteFim,f.fiscIni||f.fiscFim,f.diasVencer,f.armazenado]
     .filter(Boolean).length;
 }
 
+// ── Filtro "Fiscalizadas no período" (data de Fiscalização) ──
+// Usa o campo de Fiscalização da obra (fiscalizacao; dataFiscalizacao nos registros antigos).
+// Obra sem data de fiscalização fica de fora quando o filtro está ativo.
+function obraFiscalizadaNoPeriodo(o, ini, fim){
+  const d = o.fiscalizacao || o.dataFiscalizacao || '';
+  if (!d) return false;
+  if (ini && d < ini) return false;
+  if (fim && d > fim) return false;
+  return true;
+}
+// Atalhos: 'este_mes' (dia 1 até hoje), 'mes_passado' (mês anterior completo), 'ult30' (últimos 30 dias, incluindo hoje)
+function periodoFiscalizacao(preset, hojeISO){
+  const [y,m,d] = hojeISO.split('-').map(Number);
+  const iso = dt => dt.getFullYear()+'-'+String(dt.getMonth()+1).padStart(2,'0')+'-'+String(dt.getDate()).padStart(2,'0');
+  if (preset === 'este_mes')    return { ini: iso(new Date(y, m-1, 1)), fim: hojeISO };
+  if (preset === 'mes_passado') return { ini: iso(new Date(y, m-2, 1)), fim: iso(new Date(y, m-1, 0)) };
+  if (preset === 'ult30')       return { ini: iso(new Date(y, m-1, d-29)), fim: hojeISO };
+  return { ini: '', fim: '' };
+}
+window.setFiltroFiscalizacao = function(preset){
+  const h = new Date(); const hojeISO = h.getFullYear()+'-'+String(h.getMonth()+1).padStart(2,'0')+'-'+String(h.getDate()).padStart(2,'0');
+  const p = periodoFiscalizacao(preset, hojeISO);
+  const a = document.getElementById('fFiscIni'), b = document.getElementById('fFiscFim');
+  if (a) a.value = p.ini; if (b) b.value = p.fim;
+  renderObras();
+};
+
 window.filtroRapido=function(tipo){
   ['fStatus','fTipo','fEmpreiteira','fFiscal','fCidade','fPendencia',
-   'fAberturaIni','fAberturaFim','fLimiteIni','fLimiteFim','fDiasVencer','fArmazenado','srch']
+   'fAberturaIni','fAberturaFim','fLimiteIni','fLimiteFim','fFiscIni','fFiscFim','fDiasVencer','fArmazenado','srch']
     .forEach(id=>{ const el=document.getElementById(id); if(el) el.value=''; });
   _filtroRapidoAtivo=tipo;
   const btnBulk=document.getElementById('btnBulkDelete');
@@ -4671,7 +4716,7 @@ window.filtroRapido=function(tipo){
 
 window.limparFiltros = function() {
   ['fStatus','fTipo','fEmpreiteira','fFiscal','fCidade','fPendencia',
-   'fAberturaIni','fAberturaFim','fLimiteIni','fLimiteFim','fDiasVencer','fArmazenado','srch']
+   'fAberturaIni','fAberturaFim','fLimiteIni','fLimiteFim','fFiscIni','fFiscFim','fDiasVencer','fArmazenado','srch']
     .forEach(id => { const el = document.getElementById(id); if(el) el.value = ''; });
   _filtroRapidoAtivo = null;
   const btnBulk=document.getElementById('btnBulkDelete'); if(btnBulk) btnBulk.style.display='none';
@@ -5290,6 +5335,44 @@ let _cfObras    = [];   // obras na fila (ordenadas por posicao)
 let _cfConfig   = {};   // configurações do gerente
 let _cfDragSrc  = null; // linha arrastada no drag-and-drop
 let _cfAbaAtiva = 'cliente'; // 'cliente' | 'melhoria'
+let _cfMelhorias = [];       // itens de melhoria vinculados a pedidos clientes (aba "Obras Melhoria")
+
+// ── Aba "Obras Melhoria": duas tabelas ───────────────────────────
+// 1) vinculadas a pedidos clientes (o cliente ainda não virou obra)  2) vinculadas a obra já em execução
+async function cfRenderMelhorias(){
+  const n=document.getElementById('cfTabMelhoriaN');
+  const ativas=_cfMelhorias.filter(o=>o.status!=='aberta');
+  if(n) n.textContent=ativas.length?'('+ativas.length+')':'';
+  const cont=document.getElementById('cfMelhoriasContainer'); if(!cont) return;
+  // situação atual do projeto de cada melhoria (o pedido segue o trâmite normal)
+  for(const o of ativas){ if(o.pedidoId && !pedidos.some(q=>q.id===o.pedidoId)) await pdBuscarPedido(o.pedidoId); }
+  const andamento=o=>{ const pm=pedidos.find(q=>q.id===o.pedidoId); return pm?melhoriaProjetoEmAndamento(pm):!!o.projetoEmAndamento; };
+  const ger=pdEhGerente();
+  const linha=o=>{ const and=andamento(o);
+    return `<tr style="border-bottom:1px solid var(--border)">
+      <td style="padding:6px;font-weight:700;color:var(--accent)">${pdEsc(o.nota)}</td>
+      <td style="padding:6px">${pdEsc(o.vinculoNota||'—')}${o.clienteObraNumero?`<div style="font-size:9px;color:#22C55E">obra ${pdEsc(o.clienteObraNumero)} em execução</div>`:''}</td>
+      <td style="padding:6px">${pdEsc(o.municipio||'—')}</td>
+      <td style="padding:6px;text-align:center;font-family:monospace">${pdEsc(o.equipRef||'—')}</td>
+      <td style="padding:6px;text-align:right">${o.usc?pdEsc(o.usc):'<span style="color:var(--muted)">a definir</span>'}</td>
+      <td style="padding:6px;text-align:center;font-size:9px;color:var(--muted)">${o.dataEntrada?fmtTxt(o.dataEntrada):'—'}</td>
+      <td style="padding:6px;text-align:center">${and?'<span style="background:#F59E0B22;color:#F59E0B;border:1px solid #F59E0B55;border-radius:6px;padding:1px 8px;font-size:9px;font-weight:700">🛠 Projeto em andamento</span>':'<span style="background:#22C55E22;color:#22C55E;border:1px solid #22C55E55;border-radius:6px;padding:1px 8px;font-size:9px;font-weight:700">Projeto pronto</span>'}</td>
+      <td style="padding:6px;text-align:center;white-space:nowrap">
+        ${ger?`<button class="btn btn-sm" style="font-size:9px;padding:2px 6px;background:rgba(34,197,94,.1);color:#22C55E;border:1px solid #22C55E44" onclick="cfModalAbrirObra('${o.id}')" ${and?'disabled title="Projeto em andamento — a obra só pode ser aberta depois do enquadramento sem pendências"':''}>🚀 Abrir</button>
+        <button class="btn btn-sm" style="font-size:9px;padding:2px 6px;background:var(--surface2);border:1px solid var(--border);color:#EF4444" onclick="cfExcluir('${o.id}')">🗑</button>`:''}
+        ${o.pedidoId?`<button class="btn btn-sm" style="font-size:9px;padding:2px 6px;background:var(--surface2);border:1px solid var(--border)" onclick="openPedidoModal('${o.pedidoId}')">📄 Pedido</button>`:''}
+      </td></tr>`; };
+  const tabela=(tit,desc,itens)=>`<div style="margin-bottom:18px">
+    <div style="font-weight:800;font-size:13px;margin-bottom:2px">${tit} <span style="color:var(--muted);font-weight:400">(${itens.length})</span></div>
+    <div style="font-size:10px;color:var(--muted);margin-bottom:6px">${desc}</div>
+    ${itens.length?`<div style="background:var(--surface);border:1px solid var(--border);border-radius:12px;overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:11px">
+      <thead><tr style="background:var(--surface2)"><th style="padding:8px 6px;text-align:left">Nota (melhoria)</th><th style="padding:8px 6px;text-align:left">Pedido cliente</th><th style="padding:8px 6px;text-align:left">Município</th>
+      <th style="padding:8px 6px">Equip.Ref.</th><th style="padding:8px 6px;text-align:right">USC</th><th style="padding:8px 6px">Entrada</th><th style="padding:8px 6px">Projeto</th><th style="padding:8px 6px">Ações</th></tr></thead>
+      <tbody>${itens.map(linha).join('')}</tbody></table></div>`:'<div style="font-size:11px;color:var(--muted);padding:8px">Nenhuma.</div>'}</div>`;
+  cont.innerHTML=
+    tabela('🔗 Obras de melhoria vinculadas a pedidos clientes','O pedido cliente ainda não virou obra. Ao abrir a obra do cliente, o sistema pergunta se abre a melhoria junto.',ativas.filter(o=>cfTabelaMelhoria(o)==='cliente'))+
+    tabela('🏗️ Obras de melhoria vinculadas a obra já em execução','A obra do pedido cliente já foi aberta e a melhoria ficou para depois.',ativas.filter(o=>cfTabelaMelhoria(o)==='execucao'));
+}
 
 // ── Render principal ─────────────────────────────────────────────
 function renderCarteiraFutura(){
@@ -5303,9 +5386,14 @@ function renderCarteiraFutura(){
       <button id="cfTabCliente" onclick="cfSetAba('cliente')"
         style="padding:6px 20px;border-radius:8px;border:none;cursor:pointer;font-weight:700;font-size:13px;
         background:var(--accent);color:#fff">📋 Obras Cliente</button>
-      <button id="cfTabMelhoria" onclick="toast('Obras Melhoria será implementado na próxima fase.','warn')"
-        style="padding:6px 20px;border-radius:8px;border:1px solid var(--border);cursor:not-allowed;font-size:13px;
-        background:var(--surface);color:var(--muted);opacity:.5" title="Em breve — próxima fase">🔧 Obras Melhoria</button>
+      <button id="cfTabMelhoria" onclick="cfSetAba('melhoria')"
+        style="padding:6px 20px;border-radius:8px;border:1px solid var(--border);cursor:pointer;font-weight:700;font-size:13px;
+        background:var(--surface);color:var(--muted)">🔧 Obras Melhoria <span id="cfTabMelhoriaN"></span></button>
+    </div>
+
+    <div id="cfAbaMelhoria" style="display:none">
+      <div style="font-size:11px;color:var(--muted);margin-bottom:12px">Pedidos de projeto de melhoria vinculados a pedidos clientes. Entram aqui junto com o pedido cliente (mesmo com o projeto em andamento) ou quando o próprio pedido de melhoria é colocado na carteira. Não entram na seleção automática da fila de clientes.</div>
+      <div id="cfMelhoriasContainer"><div class="loading">Carregando...</div></div>
     </div>
 
     <div id="cfAbaCliente">
@@ -5356,14 +5444,22 @@ window.cfSetAba = function(aba){
   document.getElementById('cfTabCliente').style.background = aba==='cliente' ? 'var(--accent)' : 'var(--surface)';
   document.getElementById('cfTabCliente').style.color = aba==='cliente' ? '#fff' : 'var(--muted)';
   document.getElementById('cfAbaCliente').style.display = aba==='cliente' ? '' : 'none';
+  const tm=document.getElementById('cfTabMelhoria'), am=document.getElementById('cfAbaMelhoria');
+  if(tm){ tm.style.background = aba==='melhoria' ? 'var(--accent)' : 'var(--surface)'; tm.style.color = aba==='melhoria' ? '#fff' : 'var(--muted)'; }
+  if(am) am.style.display = aba==='melhoria' ? '' : 'none';
+  if(aba==='melhoria') cfRenderMelhorias();
 };
 
 // ── Carregar obras do Firestore ──────────────────────────────────
 async function cfLoadObras(){
   try{
     const snap = await getDocs(collection(db,'carteira_futura'));
-    _cfObras = snap.docs.map(d=>({id:d.id,...d.data()}))
+    const todos = snap.docs.map(d=>({id:d.id,...d.data()}))
       .sort((a,b)=>(a.posicao||999)-(b.posicao||999));
+    // itens de melhoria ficam na aba própria (fora da fila de clientes e da seleção automática)
+    _cfObras = todos.filter(o=>!cfEhMelhoria(o));
+    _cfMelhorias = todos.filter(o=>cfEhMelhoria(o));
+    cfRenderMelhorias();
     cfRenderFila();
     cfRenderEstatisticas();
     cfAtualizarContador();
@@ -5946,7 +6042,16 @@ window.cfToggleForcar = async function(id){
 
 window.cfExcluir = async function(id){
   if(!confirm('Excluir esta obra da fila?')) return;
+  const melh=_cfMelhorias.find(o=>o.id===id);
   await deleteDoc(doc(db,'carteira_futura',id));
+  if(melh){
+    _cfMelhorias = _cfMelhorias.filter(o=>o.id!==id); cfRenderMelhorias();
+    // o pedido de melhoria volta a ficar sem destino (segue o trâmite normal)
+    try{ const pm=melh.pedidoId?await pdBuscarPedido(melh.pedidoId):null;
+      if(pm && destinoTipo(pm)==='carteira' && pm.destino.carteiraId===id) await pdSave(pm.id,{destino:null},'Retirado da Carteira de Obras Futuras (aba Obras Melhoria)'); }
+    catch(e){ console.warn('[carteira] pedido de melhoria:',e); }
+    toast('Melhoria removida da Carteira Futura.','ok'); return;
+  }
   _cfObras = _cfObras.filter(o=>o.id!==id);
   _cfObras.forEach((o,i)=>o.posicao=i+1);
   cfRenderFila(); cfRenderEstatisticas(); cfAtualizarContador();
@@ -11406,12 +11511,15 @@ const PEDIDO_STATUS_LISTA = [
   'Aguardando Reprojeto',
   'Aguardando Enquadramento',
   'Aguardando revisão do Enquadramento',
+  'Enquadrado – com pendência',
   'Pedido atendido – Orçamento encaminhado',
   'Encerrado – Liberado sem Obra',
   'Encerrado – Cancelado',
   'Aguardando Cancelamento (Gerente)',
   'Encaminhado ODI – Loteamento',
   'Encaminhado ODI – Iluminação Pública',
+  'Carteira de Obras Futuras',
+  'Obra aberta',
 ];
 
 let pedidos=[], unsubPedidos=null;
@@ -11467,7 +11575,7 @@ function checklistTemPendencia(p){ return !!p.checklistConcluido && checklistPen
 function analiseDocumentalOk(p){
   if(!pedidoEhRural(p)) return true;
   if(!p.analiseDocumentalConcluida) return false;
-  if(terceirosNecessarios(p) && !p.terceirosConferido) return false;
+  // a conferência de terceiros (④) não bloqueia o enquadramento: o feedback ao cliente é complementado depois
   if(analiseDocAberta(p)) return false;   // #Analise2 em diante em andamento
   return true;
 }
@@ -11478,6 +11586,7 @@ function computeStatusPedido(p){
   if(p.acaoAnalista==='Liberado sem Obra') return 'Encerrado – Liberado sem Obra';
   if(p.acaoAnalista==='Cancelado') return 'Encerrado – Cancelado';
   if(p.acaoAnalista===ACAO_DESPACHO_CANC) return cancelamentoEfetivado(p)?'Encerrado – Cancelado':'Aguardando Cancelamento (Gerente)';
+  if(ACOES_ABERTURA_OBRA.includes(p.acaoAnalista) && destinoTipo(p)==='obra') return 'Obra aberta';
   if(p.acaoAnalista==='Abertura de Obra (Loteamento)') return 'Encaminhado ODI – Loteamento';
   if(p.acaoAnalista==='Abertura de Obra (Iluminação Pública)') return 'Encaminhado ODI – Iluminação Pública';
   if(!p.dataEncaminhamentoProjetista) return 'Analista Verificando';
@@ -11485,8 +11594,11 @@ function computeStatusPedido(p){
   const analiseOk=analiseDocumentalOk(p);
   const projetoEntregue=!!p.dataRetornoProjetista;
   if(p.dataEnquadramento){
-    if(analiseDocAberta(p)) return 'Aguardando análise documental';
+    if(analiseDocAberta(p) || documentalIncompleta(p).length) return 'Aguardando análise documental';
     if(revisaoEnquadramentoPendente(p)) return 'Aguardando revisão do Enquadramento';
+    if(destinoTipo(p)==='obra') return 'Obra aberta';
+    if(destinoTipo(p)==='carteira') return 'Carteira de Obras Futuras';
+    if(pendenciasImpeditivasDestino(p).length) return 'Enquadrado – com pendência';
     return 'Pedido atendido – Orçamento encaminhado';
   }
   if(p.reprojetoPendente) return 'Aguardando Reprojeto';
@@ -11523,7 +11635,7 @@ function prazoInfo(p){
   const cfg=TIPOS_SOLICITACAO[p.tipoSolicitacao];
   if(!cfg||!p.dataAberturaPedido) return {tipo:'sem'};
   const st=computeStatusPedido(p);
-  if(statusEhEncerrado(st) || st.indexOf('Encaminhado ODI')===0) return {tipo:'encerrado'};
+  if(statusEhEncerrado(st) || st.indexOf('Encaminhado ODI')===0 || (st==='Obra aberta' && !p.dataEnquadramento)) return {tipo:'encerrado'};
   const limite=prazoLimitePedido(p);
   const base=pdAddDias(p.dataAberturaPedido, cfg.prazoDias);
   if(p.dataEnquadramento){
@@ -11594,7 +11706,8 @@ function pdNumKm(v){ const n=parseFloat(String(v==null?'':v).replace(',','.')); 
 function pedidoTemAnaliseDocumental(p){ return pedidoEhRural(p); }
 function analiseDocNome(a){ return '#Analise'+a.n; }
 function arPendenciasDocumentais(p,a){
-  return arGerarFeedback(p,a,{soDocumental:true}).filter(i=>i.n!=='ok').map(i=>({texto:i.t, nivel:i.n==='erro'?'erro':'obs'}));
+  // "nenhuma autorização de terceiros registrada" é tratado na ④ (conferência complementar), não na análise documental
+  return arGerarFeedback(p,a,{soDocumental:true}).filter(i=>i.n!=='ok' && !/nenhuma autorização registrada/.test(i.t)).map(i=>({texto:i.t, nivel:i.n==='erro'?'erro':'obs'}));
 }
 function analiseDoc1(p,a,hoje,por){
   return {n:1, abertaEm:p.dataEncaminhamentoProjetista||p.dataAberturaPedido||hoje, abertaPor:null, motivo:'Análise inicial',
@@ -11604,18 +11717,88 @@ function analiseDoc1(p,a,hoje,por){
 function analisesDocumentais(p){
   if(Array.isArray(p.analisesDoc) && p.analisesDoc.length) return p.analisesDoc;
   if(pedidoTemAnaliseDocumental(p) && p.analiseDocumentalConcluida){
-    const a=analiseDoc1(p, arMesclar(p.analiseRural), p.analiseDocumentalEm||null, p.analiseDocumentalPor||null);
+    // sem a data gravada, usa a melhor data disponível — a análise já está concluída e não pode parecer "em andamento"
+    const a=analiseDoc1(p, arMesclar(p.analiseRural), p.analiseDocumentalEm||p.dataEncaminhamentoProjetista||p.dataAberturaPedido||'1970-01-01', p.analiseDocumentalPor||null);
     a.legado=true; return [a];
   }
   return [];
 }
 function analiseDocAberta(p){ return analisesDocumentais(p).find(a=>!a.concluidaEm)||null; }
 function ultimaAnaliseDocConcluida(p){ const l=analisesDocumentais(p).filter(a=>a.concluidaEm); return l.length?l[l.length-1]:null; }
+// ── Conferência da autorização de terceiros ──
+// Necessidade definida pelo Gerente na validação do projeto (depois da #Analise1). Não abre nova análise e NÃO muda prazo.
+// p.conferenciaTerceiros = {v, concluidaEm, por, pontos:[{id:'T<v>.<i>', texto, nivel, origem:'T'}]}
+// Sem autorização = pendência; nome que não bate com confrontante, ou sem confrontantes = ponto de atenção (observação).
+function arPontosTerceiros(p,a){
+  const auts=arTercPreenchidas(a.terceiros);
+  const out=[];
+  if(!auts.length) out.push({texto:'Autorização de passagem de terceiros não apresentada (exigida na validação do projeto).', nivel:'erro'});
+  arFeedbackTerceiros(p,a).forEach(i=>{
+    if(/nenhuma autorização registrada/.test(i.t)) return;
+    out.push({texto:i.t, nivel:i.n==='erro'?'erro':'obs'});
+  });
+  return out;
+}
+function conferenciaTerceirosNova(p,a,hoje,por){
+  const v=((p.conferenciaTerceiros&&p.conferenciaTerceiros.v)||0)+1;
+  return {v, concluidaEm:hoje, por:por||null, pontos:arPontosTerceiros(p,a).map((x,i)=>({...x, id:'T'+v+'.'+(i+1), origem:'T'}))};
+}
+// ④ Conferência complementar: pendente quando o Gerente exigiu e ninguém conferiu ainda.
+// Prazo = data limite do pedido (o mesmo do enquadramento). Não bloqueia o enquadramento.
+function terceirosConferenciaPendente(p){ return terceirosNecessarios(p) && !p.terceirosConferido; }
+function terceirosVerificacaoGerentePendente(p){
+  const ct=p.conferenciaTerceiros;
+  return terceirosNecessarios(p) && !!p.terceirosConferido && !!(ct && ct.auto && ct.verificacaoGerente && ct.verificacaoGerente.pendente);
+}
+// Gerente exigiu terceiros e a autorização já tinha sido registrada na #Analise1: a ④ nasce concluída,
+// com uma tarefa para o Gerente confirmar com o cliente se é da pessoa correta (o documento veio antes do projeto).
+function terceirosAutoConferencia(p,a,hoje,por){
+  if(!terceirosNecessarios(p) || p.terceirosConferido || !p.analiseDocumentalConcluida) return null;
+  if(!arTercPreenchidas(a.terceiros).length) return null;
+  const ct=conferenciaTerceirosNova(p,a,hoje,por);
+  ct.auto=true; ct.verificacaoGerente={pendente:true, feitaEm:null, por:null, obs:''};
+  return {terceirosConferido:true, terceirosConferidoEm:hoje, conferenciaTerceiros:ct};
+}
+
+// ── Feedback ao cliente ──
+// Só documental + órgãos competentes (ou, se cancelado, o motivo). A verificação em campo NÃO entra (é informação do Gerente).
+// O Gerente copia no enquadramento e confirma que repassou; se o texto mudar depois, o repasse volta a ficar pendente.
+function feedbackClienteTexto(p){
+  const nota=p.nota||'';
+  if(computeStatusPedido(p)==='Encerrado – Cancelado') return 'Pedido '+nota+' — cancelado.\nMotivo: '+(p.motivoCancelamento||'não informado')+'.';
+  let pend=[], obs=[];
+  if(pedidoTemAnaliseDocumental(p) && ultimaAnaliseDocConcluida(p)){
+    const c=pendenciasConsolidadas(p);
+    pend=c.filter(i=>i.nivel==='erro').map(i=>i.texto); obs=c.filter(i=>i.nivel!=='erro').map(i=>i.texto);
+  } else {
+    pend=checklistPendentes(p).map(i=>'Documento não entregue: '+i.documento+'.');
+  }
+  const L=['Pedido '+nota+' — situação documental'];
+  L.push(pend.length?'Pendências:\n'+pend.map(t=>'• '+t).join('\n'):'Sem pendências documentais.');
+  if(obs.length) L.push('Observações:\n'+obs.map(t=>'• '+t).join('\n'));
+  if(terceirosConferenciaPendente(p)) L.push('Autorização de passagem de terceiros: em conferência — será informada posteriormente.');
+  const ol=p.orgaosLiberacao||{}, orgs=Object.keys(ol);
+  if(orgs.length) L.push('A execução depende de aprovação de órgão competente: '+orgs.map(o=>o+(ol[o].liberadoEm?' (liberado)':' (aguardando liberação)')).join(', ')+'.');
+  return L.join('\n');
+}
+function feedbackRepassePendente(p){
+  if(!p.dataEnquadramento || statusEhEncerrado(computeStatusPedido(p))) return false;
+  const f=p.feedbackCliente;
+  return !(f && f.repassadoEm && f.texto===feedbackClienteTexto(p));
+}
 // O que continua em aberto depois da última análise concluída (erros = pendências; obs = observações).
+// Os pontos da conferência de terceiros entram até serem revisados numa análise seguinte.
 function pendenciasConsolidadas(p){
   const u=ultimaAnaliseDocConcluida(p); if(!u) return [];
-  return [...(u.itens||[]).filter(i=>i.situacao!=='resolvido'), ...(u.novas||[])]
+  const base=[...(u.itens||[]).filter(i=>i.situacao!=='resolvido'), ...(u.novas||[])]
     .map(i=>({id:i.id, texto:i.texto, nivel:i.nivel, origem:i.origem||u.n}));
+  const ct=p.conferenciaTerceiros;
+  if(ct && p.terceirosConferido && terceirosNecessarios(p)){
+    const levados=new Set(analisesDocumentais(p).flatMap(a=>(a.itens||[]).map(i=>i.id)));
+    const textos=new Set(base.map(i=>i.texto));
+    (ct.pontos||[]).forEach(i=>{ if(!levados.has(i.id) && !textos.has(i.texto)) base.push({id:i.id, texto:i.texto, nivel:i.nivel, origem:'T'}); });
+  }
+  return base;
 }
 function prazoAnaliseDoc(a){
   if(!a || a.n<2 || !a.abertaEm) return null;
@@ -11649,7 +11832,60 @@ function feedbackConsolidadoTexto(p){
   if(ob.length) t+='Observações:\n'+ob.map(i=>'• '+i.texto).join('\n');
   return t.trim();
 }
+// ── Formatos de cópia do feedback ──
+// SAP: o editor de texto do SAP tem 72 colunas por linha e corta o que passar disso.
+// Quebra cada linha em no máximo 72 caracteres (sem cortar palavras) e completa com espaços
+// até 72, para cada item começar numa linha nova mesmo que o SAP junte as linhas coladas.
+// Troca travessão e marcador "•" por "-" (caracteres simples).
+const SAP_LARGURA_LINHA = 72;
+function textoParaSap(txt, largura){
+  const W=largura||SAP_LARGURA_LINHA, out=[];
+  const norm=String(txt||'').replace(/\r/g,'').replace(/[—–]/g,'-').replace(/•/g,'-')
+    .replace(/[‘’]/g,"'").replace(/[“”]/g,'"').replace(/…/g,'...').replace(/\t/g,' ');
+  norm.split('\n').forEach(linha=>{
+    linha=linha.replace(/\s+$/,'');
+    if(!linha){ out.push(''); return; }
+    const recuo=/^\s*- /.test(linha)?'  ':'';
+    let atual='';
+    linha.split(/ +/).filter(Boolean).forEach(pal=>{
+      while(pal.length>W-recuo.length){                 // palavra maior que a linha: corta
+        if(atual && atual!==recuo){ out.push(atual); atual=recuo; }
+        const cabe=W-atual.length; out.push(atual+pal.slice(0,cabe)); pal=pal.slice(cabe); atual=recuo;
+      }
+      if(!atual || atual===recuo) atual+=pal;
+      else if(atual.length+1+pal.length<=W) atual+=' '+pal;
+      else { out.push(atual); atual=recuo+pal; }
+    });
+    if(atual && atual!==recuo) out.push(atual);
+  });
+  return out.map(l=>l.padEnd(W,' ')).join('\r\n');
+}
+// Word / e-mail: HTML simples (título e "Pendências:" em negrito, itens "•" viram lista).
+function textoParaHtml(txt){
+  const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const linhas=String(txt||'').replace(/\r/g,'').split('\n'); let h='', lista=false;
+  linhas.forEach((l,i)=>{
+    const m=l.match(/^\s*[•-]\s+(.*)$/);
+    if(m){ if(!lista){ h+='<ul>'; lista=true; } h+='<li>'+esc(m[1])+'</li>'; return; }
+    if(lista){ h+='</ul>'; lista=false; }
+    if(!l.trim()) return;
+    h+=(i===0||/:\s*$/.test(l))?'<p><b>'+esc(l)+'</b></p>':'<p>'+esc(l)+'</p>';
+  });
+  if(lista) h+='</ul>';
+  return '<div style="font-family:Calibri,Arial,sans-serif;font-size:11pt">'+h+'</div>';
+}
 // Nova análise concluída depois do enquadramento: o Gerente precisa revisar o enquadramento.
+// ── Enquadramento sem a análise documental completa ──
+// O Gerente pode enquadrar antes; o que faltava fica registrado em p.enquadramentoSemDoc = {pendencias:[...], em, por}
+// (contabilizado no dashboard) e o trabalho documental continua na fila depois do enquadramento.
+function documentalIncompleta(p){
+  const l=[];
+  if(!checklistConcluidoOuDispensado(p)) l.push('Checklist documental não concluído');
+  if(pedidoTemAnaliseDocumental(p) && !p.analiseDocumentalConcluida) l.push('#Analise1 (análise documental detalhada) não concluída');
+  const ab=analiseDocAberta(p); if(ab) l.push(analiseDocNome(ab)+' em andamento');
+  return l;
+}
+function enquadradoSemDocumental(p){ return !!(p.dataEnquadramento && p.enquadramentoSemDoc); }
 function revisaoEnquadramentoPendente(p){ return !!(p.dataEnquadramento && p.revisaoEnquadramento && p.revisaoEnquadramento.pendente); }
 
 // ── Reanálise (agora = análise #2 em diante em andamento) / órgãos / campo ──
@@ -11711,7 +11947,7 @@ function acoesPendentes(p){
   }
   if(acao==='Abertura de Obra (Loteamento)'||acao==='Abertura de Obra (Iluminação Pública)'){
     if(medida145Pendente(p)) add(['Analista'],'Imputar a Medida 145 no SAP (pedido encaminhado como obra ODI)',{medida145:true});
-    add(['Adm_ODI'],'Tratar como obra ODI ('+(acao.indexOf('Loteamento')>=0?'Loteamento':'Iluminação Pública')+')'); return out;
+    if(destinoTipo(p)!=='obra') add(['Adm_ODI'],'Tratar como obra ODI ('+(acao.indexOf('Loteamento')>=0?'Loteamento':'Iluminação Pública')+')'); return out;
   }
   if(!p.dataEncaminhamentoProjetista){ add(['Analista'],'Definir o projetista e encaminhar o pedido para projeto'+paTxt,{atraso:pa.tipo==='vencido'}); return out; }
   const rural=pedidoEhRural(p);
@@ -11725,9 +11961,6 @@ function acoesPendentes(p){
       const dias=diff(p.dataEncaminhamentoProjetista, pdHojeStr());
       add(['Projetista'],'Entregar o projeto'+(p.projetista?' — '+p.projetista:'')+' ('+dias+' d de '+lim+' d de referência)',{projetista:true, atraso:dias>lim});
     }
-    if(!checklistOk) add(['Estagiário','Analista'],'Conferir o checklist documental');
-    if(rural && !p.analiseDocumentalConcluida) add(['Adm_ODI','Estagiário'],'Análise documental detalhada (matrícula, passagem, ambiental, desenho)');
-    if(terceirosNecessarios(p) && !p.terceirosConferido) add(['Adm_ODI','Estagiário'],'Conferir a autorização de passagem de terceiros');
     if(p.dataRetornoProjetista && !p.validacaoGerenteOk && !p.reprojetoPendente) add(['Gerente'],'Análise do projeto entregue'+(preAnaliseFeita(p)?'':' (pré-análise do Estagiário ainda não feita — não bloqueia)'),{gerente:g});
     if(p.validacaoGerenteOk && checklistOk && analiseDocumentalOk(p)) add(['Gerente'],'Realizar o enquadramento'+(rural&&p.classificacaoPonto?' ('+p.classificacaoPonto+')':''),{gerente:g});
   }
@@ -11744,6 +11977,13 @@ function acoesPendentes(p){
   });
   const r=reanaliseAberta(p);
   if(r){ const lim=reanalisePrazo(r); add(['Adm_ODI','Estagiário'],'Análise documental '+analiseDocNome(r)+' — até '+fmtTxt(lim),{reanalise:true, atraso:!!lim&&lim<pdHojeStr()}); }
+  if(!checklistOk) add(['Estagiário','Analista'],'Conferir o checklist documental'+(p.dataEnquadramento?' (pedido já enquadrado sem a análise documental completa)':''));
+  if(rural && !p.analiseDocumentalConcluida) add(['Adm_ODI','Estagiário'],'Análise documental detalhada (matrícula, passagem, ambiental, desenho)'+(p.dataEnquadramento?' — pedido já enquadrado sem ela':''),{semDoc:!!p.dataEnquadramento});
+  if(terceirosConferenciaPendente(p)){ const lim=prazoLimitePedido(p); const d=lim?diff(pdHojeStr(),lim):null;
+    add(['Adm_ODI','Estagiário'],'④ Conferência complementar: autorização de passagem de terceiros'+(lim?' — até '+fmtTxt(lim)+(d<0?' (VENCIDO há '+Math.abs(d)+' d)':' (faltam '+d+' d)'):'')+(p.dataEnquadramento?' · pedido já enquadrado: o feedback ao cliente será complementado':''),{terceiros:true, atraso:d!=null&&d<0}); }
+  if(terceirosVerificacaoGerentePendente(p)) add(['Gerente'],'Verificar com o cliente se a autorização de terceiros (apresentada antes do projeto) é da pessoa correta',{gerente:g, terceirosVerif:true});
+  if(feedbackRepassePendente(p)) add(['Gerente'],'Repassar o feedback ao cliente'+(p.feedbackCliente&&p.feedbackCliente.repassadoEm?' (mudou desde o último repasse)':''),{gerente:g, feedback:true});
+  if(destinoPendente(p)) add(['Gerente'],'Definir o destino: Carteira de Obras Futuras ou abrir a obra',{gerente:g, destino:true});
   if(revisaoEnquadramentoPendente(p)) add(['Gerente'],'Revisar o enquadramento — '+(p.revisaoEnquadramento.motivo||'nova análise documental concluída'),{gerente:g, revisaoEnq:true});
   return out;
 }
@@ -11792,6 +12032,37 @@ function arJustificativaTexto(d){
   if(x.justificativa==='__OUTRO__') return (x.outroTexto||'').trim();
   return (x.justificativa||'').trim();
 }
+// Itens da autorização de passagem de terceiros (só quando o Gerente define, na validação do projeto, que é necessária).
+// Nome que não bate com confrontante, ou matrícula sem confrontantes, é ponto de atenção (aviso), não pendência.
+function arFeedbackTerceiros(p,a){
+  const out=[]; const E=t=>out.push({n:'erro',t}), W=t=>out.push({n:'aviso',t});
+  const m=a.matricula, t=a.terceiros;
+  const confr=(m.confrontantes||[]).map(x=>String(x).trim()).filter(Boolean);
+    const auts=arTercPreenchidas(t);
+    if(!auts.length) W('Autorização de passagem de terceiros: nenhuma autorização registrada ainda.');
+    const locMat=String(m.localidade||'').trim();
+    auts.forEach((x,ix)=>{
+      const nome=String(x.nome||'').trim();
+      const rot='Autorização de terceiros '+(ix+1)+(nome?' ('+nome+')':'');
+      if(!nome) W(rot+': nome de quem autorizou não informado.');
+      else if(confr.length && !confr.some(c=>pdMatchNome(c,nome))) W(rot+': o nome não corresponde a nenhum dos confrontantes da matrícula — levar em consideração (conferir grafia ou se o imóvel é de outro confrontante).');
+      if(x.nomeVisivel==='nao') E(rot+': nome não está legível.');
+      if(x.matriculaPreenchida==='nao') E(rot+': sem nº de matrícula.');
+      else if(x.matriculaPreenchida==='sim'){
+        if(!pdNumMat(x.matricula)) W(rot+': informado que tem matrícula, mas o nº não foi registrado.');
+        else if(pdNumMat(m.numero) && pdNumMat(x.matricula)===pdNumMat(m.numero)) W(rot+': mesma matrícula do solicitante ('+m.numero+') — deveria ser a matrícula do terceiro.');
+      }
+      const loc=String(x.localidade||'').trim();
+      if(loc && locMat && pdNorm(loc)!==pdNorm(locMat) && !pdNorm(loc).includes(pdNorm(locMat)) && !pdNorm(locMat).includes(pdNorm(loc))) W(rot+': localidade ('+loc+') diferente da localidade da matrícula do solicitante ('+locMat+').');
+      if(x.nomeVisivel===''||x.matriculaPreenchida==='') W(rot+': itens ainda não conferidos (legibilidade do nome ou matrícula).');
+    });
+    if(auts.length && confr.length){
+      const sem=confr.filter(c=>!auts.some(x=>pdMatchNome(x.nome,c)));
+      if(sem.length) W('Confrontantes da matrícula sem autorização de terceiros correspondente: '+sem.join(', ')+' (verificar se a rede passa por eles).');
+    }
+    if(!confr.length && auts.length) W('Não foi possível comparar as autorizações de terceiros com os confrontantes: confrontantes da matrícula não informados.');
+    return out;
+}
 // Retorna [{n:'erro'|'aviso'|'ok', t:texto}]
 function arGerarFeedback(p,a,opt){
   const out=[]; const E=t=>out.push({n:'erro',t}), W=t=>out.push({n:'aviso',t});
@@ -11833,6 +12104,12 @@ function arGerarFeedback(p,a,opt){
     if(s.localidadePreenchida==='nao') E('Autorização do solicitante sem a localidade preenchida.');
     if(s.nomeLegivel==='nao') E('Autorização do solicitante com nome ilegível ou sem assinatura.');
     if(s.matriculaPreenchida===''||s.localidadePreenchida===''||s.nomeLegivel==='') W('Autorização do solicitante: itens ainda não conferidos (matrícula, localidade ou assinatura).');
+    // quem assinou precisa ser dono da matrícula (com 1 ou mais proprietários)
+    if(assin.length && donos.length){
+      const estranhos=assin.filter(x=>!donos.some(dn=>pdMatchNome(x,dn)));
+      if(estranhos.length) E('Autorização de passagem do solicitante assinada por '+estranhos.join(', ')+', que não consta'+(estranhos.length>1?'m':'')+' como proprietário'+(estranhos.length>1?'s':'')+' da matrícula ('+donos.join(', ')+') — conferir grafia ou apresentar autorização do proprietário.');
+    }
+    if(donos.length===1 && !assin.length) W('Informe quem assinou a autorização do solicitante para conferir com o proprietário da matrícula.');
     if(donos.length>1){
       if(!assin.length) W('Matrícula com '+donos.length+' proprietários: informe quem assinou a autorização do solicitante para conferir se todos autorizaram.');
       else {
@@ -11843,31 +12120,7 @@ function arGerarFeedback(p,a,opt){
   }
 
   // Autorização de terceiros (só quando o Gerente define que é necessária) — podem ser várias
-  if(terceirosNecessarios(p)){
-    const auts=arTercPreenchidas(t);
-    if(!auts.length) W('Autorização de passagem de terceiros: nenhuma autorização registrada ainda.');
-    const locMat=String(m.localidade||'').trim();
-    auts.forEach((x,ix)=>{
-      const nome=String(x.nome||'').trim();
-      const rot='Autorização de terceiros '+(ix+1)+(nome?' ('+nome+')':'');
-      if(!nome) W(rot+': nome de quem autorizou não informado.');
-      else if(confr.length && !confr.some(c=>pdMatchNome(c,nome))) W(rot+': o nome não corresponde a nenhum dos confrontantes da matrícula — levar em consideração (conferir grafia ou se o imóvel é de outro confrontante).');
-      if(x.nomeVisivel==='nao') E(rot+': nome não está legível.');
-      if(x.matriculaPreenchida==='nao') E(rot+': sem nº de matrícula.');
-      else if(x.matriculaPreenchida==='sim'){
-        if(!pdNumMat(x.matricula)) W(rot+': informado que tem matrícula, mas o nº não foi registrado.');
-        else if(pdNumMat(m.numero) && pdNumMat(x.matricula)===pdNumMat(m.numero)) W(rot+': mesma matrícula do solicitante ('+m.numero+') — deveria ser a matrícula do terceiro.');
-      }
-      const loc=String(x.localidade||'').trim();
-      if(loc && locMat && pdNorm(loc)!==pdNorm(locMat) && !pdNorm(loc).includes(pdNorm(locMat)) && !pdNorm(locMat).includes(pdNorm(loc))) W(rot+': localidade ('+loc+') diferente da localidade da matrícula do solicitante ('+locMat+').');
-      if(x.nomeVisivel===''||x.matriculaPreenchida==='') W(rot+': itens ainda não conferidos (legibilidade do nome ou matrícula).');
-    });
-    if(auts.length && confr.length){
-      const sem=confr.filter(c=>!auts.some(x=>pdMatchNome(x.nome,c)));
-      if(sem.length) W('Confrontantes da matrícula sem autorização de terceiros correspondente: '+sem.join(', ')+' (verificar se a rede passa por eles).');
-    }
-    if(!confr.length && auts.length) W('Não foi possível comparar as autorizações de terceiros com os confrontantes: confrontantes da matrícula não informados.');
-  }
+  if(terceirosNecessarios(p) || arTercPreenchidas(a.terceiros).length) arFeedbackTerceiros(p,a).forEach(i=>out.push(i));
 
   // Ambiental / construtivo
   const confere=(rotulo,cita,mat,loc)=>{
@@ -11905,6 +12158,218 @@ function arGerarFeedback(p,a,opt){
 function arFeedbackTexto(p,itens){
   const linhas=itens.filter(i=>i.n!=='ok').map(i=>'• '+i.t);
   return 'Análise documental — Nota '+(p.nota||'')+' (Ligação nova Rural)\n'+(linhas.length?linhas.join('\n'):'Sem pendências ou inconsistências identificadas.');
+}
+// ── Destino do pedido (Etapa 8) ──────────────────────
+// p.destino = {tipo:'carteira', usc, em, por} | {tipo:'obra', obraId, obraNumero, tipoObra:'R1'|'R2'|'ODI', em, por}
+// RD é a modalidade (R1 ou R2); ODI é a outra modalidade. Obra Celesc é sempre RD — R2.
+const TIPOS_OBRA_DESTINO = {R1:'RD — R1', R2:'RD — R2', ODI:'ODI'};
+function destinoTipo(p){ return (p.destino && p.destino.tipo) || ''; }
+// O destino é definido depois do enquadramento (com a análise documental e a revisão em dia),
+// ou direto nos pedidos de Abertura de Obra (Loteamento/IP), que viram obra ODI.
+function destinoLiberado(p){
+  if(destinoTipo(p)==='obra') return false;
+  if(pedidoEhAberturaObra(p)) return true;
+  return p.acaoAnalista==='Enviado para Projeto' && !!p.dataEnquadramento && !analiseDocAberta(p) && !revisaoEnquadramentoPendente(p);
+}
+// Pendências que impedem o destino (Carteira Futura ou abrir obra): parte documental incompleta,
+// pendências documentais (erros) em aberto e conferência de terceiros pendente.
+// Observações (avisos) NÃO impedem. Abertura de Obra (Loteamento/IP) não passa por isso.
+function pendenciasImpeditivasDestino(p){
+  if(pedidoEhAberturaObra(p) || p.acaoAnalista!=='Enviado para Projeto') return [];
+  const l=[...documentalIncompleta(p)];
+  if(pedidoTemAnaliseDocumental(p) && ultimaAnaliseDocConcluida(p)) pendenciasConsolidadas(p).filter(i=>i.nivel==='erro').forEach(i=>l.push(i.texto));
+  else if(p.checklistConcluido) checklistPendentes(p).forEach(i=>l.push('Documento não entregue: '+i.documento));
+  if(terceirosConferenciaPendente(p)) l.push('Conferência da autorização de passagem de terceiros pendente');
+  return l;
+}
+// Card "Com pendência": enquadrado, ainda sem destino, parado por pendência.
+function pedidoComPendenciaDestino(p){
+  return !!p.dataEnquadramento && !destinoTipo(p) && !statusEhEncerrado(computeStatusPedido(p)) && pendenciasImpeditivasDestino(p).length>0;
+}
+function destinoPendente(p){ return destinoLiberado(p) && !destinoTipo(p) && !pedidoEhAberturaObra(p) && !pendenciasImpeditivasDestino(p).length; }
+
+// ── Pedido cliente × pedido de melhoria vinculado (Carteira Futura e abertura de obra) ──
+// O pedido de melhoria tem p.pedidoOrigem = {id, nota}; o pedido cliente tem p.pedidosMelhoriaVinculados = [{id, nota}].
+// Projeto em andamento = a melhoria ainda não está pronta para destino (sem enquadramento, análise aberta ou com pendência).
+function melhoriaProjetoEmAndamento(pm){
+  return !destinoLiberado(pm) || pendenciasImpeditivasDestino(pm).length>0;
+}
+// A melhoria pode entrar na Carteira junto com o pedido cliente mesmo com o projeto em andamento (não segura a nota cliente).
+function bloqueioMelhoriaJuntoCarteira(pm){
+  if(!pm) return 'Pedido de melhoria não encontrado.';
+  if(destinoTipo(pm)==='obra') return 'A melhoria '+(pm.nota||'')+' já tem obra aberta.';
+  if(destinoTipo(pm)==='carteira') return 'A melhoria '+(pm.nota||'')+' já está na Carteira Futura.';
+  if(statusEhEncerrado(computeStatusPedido(pm))) return 'O pedido de melhoria '+(pm.nota||'')+' está encerrado.';
+  return null;
+}
+// Situação curta de um pedido vinculado, para os avisos.
+function situacaoVinculo(p){
+  if(!p) return 'não encontrado';
+  if(destinoTipo(p)==='obra') return 'obra aberta nº '+(p.destino.obraNumero||'?');
+  if(destinoTipo(p)==='carteira') return 'na Carteira Futura'+(melhoriaProjetoEmAndamento(p)?' (projeto em andamento)':'');
+  return computeStatusPedido(p);
+}
+// Carteira Futura: item de melhoria × item cliente.
+function cfEhMelhoria(o){ return !!o && o.categoria==='melhoria'; }
+// Tabela do item de melhoria: 'cliente' (o pedido cliente ainda não virou obra) ou 'execucao' (o pedido cliente já virou obra).
+function cfTabelaMelhoria(o){ return o && o.clienteObraNumero ? 'execucao' : 'cliente'; }
+function tiposObraPermitidos(p){
+  if(pedidoEhAberturaObra(p)) return ['ODI'];
+  if(pedidoEhObraCelesc(p)) return ['R2'];
+  return ['R1','R2','ODI'];
+}
+function bloqueioCarteira(p, usc){
+  if(pedidoEhAberturaObra(p)) return 'Pedido de Abertura de Obra (Loteamento/IP) vai direto para obra ODI.';
+  if(!destinoLiberado(p)) return destinoTipo(p)==='obra'?'Este pedido já tem obra aberta.':'O destino só é definido depois do enquadramento.';
+  if(destinoTipo(p)==='carteira') return 'O pedido já está na Carteira de Obras Futuras.';
+  { const pe=pendenciasImpeditivasDestino(p); if(pe.length) return 'O pedido tem '+pe.length+' pendência(s) e não pode ir para a Carteira de Obras Futuras: '+pe.join('; ')+'.'; }
+  if(!String(p.equipamentoRef==null?'':p.equipamentoRef).trim()) return 'O pedido não tem Equipamento de Referência (obrigatório na Carteira Futura). Preencha na Ação do Analista.';
+  const n=Number(String(usc==null?'':usc).trim().replace(',','.'));
+  if(!String(usc==null?'':usc).trim() || !Number.isInteger(n) || n<=0) return 'Informe a quantidade de USC (número inteiro maior que zero).';
+  return null;
+}
+function bloqueioAbrirObra(p, tipoObra){
+  if(!destinoLiberado(p)) return destinoTipo(p)==='obra'?'Este pedido já tem obra aberta.':'A obra só é aberta depois do enquadramento.';
+  { const pe=pendenciasImpeditivasDestino(p); if(pe.length) return 'O pedido tem '+pe.length+' pendência(s) e a obra não pode ser aberta: '+pe.join('; ')+'.'; }
+  if(!tiposObraPermitidos(p).includes(tipoObra)) return pedidoEhObraCelesc(p)?'Obra Celesc é sempre RD — R2.':'Tipo de obra não permitido para este pedido.';
+  return null;
+}
+
+// ── Quadro (Kanban) (Etapa 9) ────────────────────────
+const PD_COLUNAS_QUADRO = [['triagem','Triagem'],['checklist','Conferência do checklist'],['documentos','Análise documental'],['projetista','Projetista'],['analiseProjeto','Análise do projeto'],
+  ['orgaosCampo','Órgãos / Campo'],['enquadramento','Enquadramento'],['pendencia','Pedidos com pendência'],['destino','Destino'],['concluidos','Concluídos']];
+// Enquadrado e parado só por pendência do cliente (ninguém da equipe tem trabalho documental a fazer):
+// fica na coluna "Pedidos com pendência" até abrirem uma nova análise (aí volta para "Análise documental").
+function pdParadoPorPendencia(p){
+  return pedidoComPendenciaDestino(p) && !analiseDocAberta(p) && !documentalIncompleta(p).length && !terceirosConferenciaPendente(p) && !revisaoEnquadramentoPendente(p);
+}
+// Colunas em que o pedido aparece (pode ser mais de uma). O cartão muda de coluna sozinho conforme as ações são registradas.
+function pdColunasQuadro(p){
+  const st=computeStatusPedido(p);
+  if(statusEhEncerrado(st) || st==='Obra aberta') return ['concluidos'];
+  const cols=[];
+  if(!analistaDecidiu(p) || despachoCancelamentoPendente(p)) cols.push('triagem');
+  if(pedidoEhAberturaObra(p)){ cols.push('destino'); return cols; }
+  if(p.acaoAnalista==='Enviado para Projeto' && p.dataEncaminhamentoProjetista){
+    const antes=!p.dataEnquadramento;
+    const enq=!!p.dataEnquadramento;
+    if((antes || enq) && !checklistConcluidoOuDispensado(p)) cols.push('checklist');
+    const faltaAnalise=pedidoTemAnaliseDocumental(p) && !p.analiseDocumentalConcluida;
+    if(((antes || enq) && faltaAnalise) || analiseDocAberta(p) || terceirosConferenciaPendente(p)) cols.push('documentos');
+    if(antes && (!p.dataRetornoProjetista || p.reprojetoPendente)) cols.push('projetista');
+    if(antes && p.dataRetornoProjetista && !p.reprojetoPendente && !p.validacaoGerenteOk) cols.push('analiseProjeto');
+    if(orgaosPendentes(p).length || campoPendente(p)) cols.push('orgaosCampo');
+    const parado=pdParadoPorPendencia(p);
+    if((antes && p.validacaoGerenteOk && checklistConcluidoOuDispensado(p) && analiseDocumentalOk(p)) || revisaoEnquadramentoPendente(p) || (feedbackRepassePendente(p) && !parado)) cols.push('enquadramento');
+    if(parado) cols.push('pendencia');
+    else if(destinoLiberado(p) && !pendenciasImpeditivasDestino(p).length) cols.push('destino');
+  }
+  return cols;
+}
+// Data em que o pedido foi concluído (para mostrar só os últimos 30 dias na coluna Concluídos).
+function pdDataConclusao(p){
+  if(destinoTipo(p)==='obra') return p.destino.em||null;
+  if(p.cancelamentoDespacho && p.cancelamentoDespacho.efetivadoEm) return p.cancelamentoDespacho.efetivadoEm;
+  return p.dataAcaoAnalista||p.dataAberturaPedido||null;
+}
+
+// ── Importação de pedidos por planilha (Etapa 7) ─────
+// Colunas do modelo: [chave interna, cabeçalho]. O cabeçalho é reconhecido sem acento, maiúsculas, "*" e o que está entre parênteses.
+const PD_IMP_COLUNAS = [
+  ['nota','Nota *'], ['tipo','Tipo de Solicitação *'], ['abertura','Data de Abertura *'], ['municipio','Município *'],
+  ['orgaoPublico','Órgão Público (Sim/Não)'], ['matricula','Matrícula Apresentada (Sim/Não/Não se aplica)'],
+  ['acao','Ação do Analista'], ['dataAcao','Data da Ação do Analista'], ['projetista','Projetista'],
+  ['encaminhamento','Data Encaminhamento ao Projetista'], ['equipRef','Equipamento de Referência'], ['escopo','Escopo do Projeto'],
+  ['retorno','Data Retorno do Projetista'], ['motivoCanc','Motivo do Cancelamento'], ['m34','Medida 34 Ativa Desde'], ['obs','Observação'],
+];
+function pdImpChaveCab(h){ return pdNorm(String(h==null?'':h).replace(/\(.*?\)/g,'').replace(/\*/g,'')); }
+// Linha de cabeçalho → {índice da coluna: chave interna}. Colunas desconhecidas são ignoradas.
+function pdImpMapaCab(cab){
+  const porChave={}; PD_IMP_COLUNAS.forEach(([k,h])=>{ porChave[pdImpChaveCab(h)]=k; });
+  const m={}; (cab||[]).forEach((h,i)=>{ const k=porChave[pdImpChaveCab(h)]; if(k && !Object.values(m).includes(k)) m[i]=k; });
+  return m;
+}
+function pdImpPad(n){ return String(n).padStart(2,'0'); }
+function pdImpDataValida(y,mo,d){ const dt=new Date(Date.UTC(y,mo-1,d)); return dt.getUTCFullYear()===y && dt.getUTCMonth()===mo-1 && dt.getUTCDate()===d; }
+// Data da planilha (nº do Excel, dd/mm/aaaa ou aaaa-mm-dd) → {v:'aaaa-mm-dd'|null} ou {erro:true}
+function pdImpData(v){
+  if(v==null || String(v).trim()==='') return {v:null};
+  if(typeof v==='number' && isFinite(v)){
+    const d=new Date(Math.round((v-25569)*86400000));
+    return {v:d.getUTCFullYear()+'-'+pdImpPad(d.getUTCMonth()+1)+'-'+pdImpPad(d.getUTCDate())};
+  }
+  const s=String(v).trim(); let m;
+  if((m=s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/))){ const d=+m[1], mo=+m[2], y=+m[3]; return pdImpDataValida(y,mo,d)?{v:y+'-'+pdImpPad(mo)+'-'+pdImpPad(d)}:{erro:true}; }
+  if((m=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))){ const y=+m[1], mo=+m[2], d=+m[3]; return pdImpDataValida(y,mo,d)?{v:y+'-'+pdImpPad(mo)+'-'+pdImpPad(d)}:{erro:true}; }
+  return {erro:true};
+}
+// Sim/Não/Não se aplica → 'sim'|'nao'|'nao_se_aplica'|'' ; null quando não reconhece
+function pdImpSimNao(v){
+  const s=pdNorm(v);
+  if(!s) return '';
+  if(['SIM','S','X','TRUE','VERDADEIRO','1'].includes(s)) return 'sim';
+  if(['NAO','N','FALSE','FALSO','0'].includes(s)) return 'nao';
+  if(['NAO SE APLICA','N A','NA'].includes(s)) return 'nao_se_aplica';
+  return null;
+}
+function pdImpMatch(v,lista){ const s=pdNorm(v); return s?(lista.find(x=>pdNorm(x)===s)||null):null; }
+function pdImpLinhaVazia(r){ return !Object.values(r||{}).some(v=>String(v==null?'':v).trim()!==''); }
+// Valida uma linha. r = {chave: valor bruto}. ctx = {notasSistema:Set, notasArquivo:Set, hoje:'aaaa-mm-dd'}
+// Retorna {erros:[], avisos:[], dados}. Linha com erro não é importada; avisos não impedem.
+function pdImpValidarLinha(r, ctx){
+  const E=[], W=[]; const txt=k=>String(r[k]==null?'':r[k]).trim();
+  const dt=(k,rot)=>{ const x=pdImpData(r[k]); if(x.erro){ E.push(rot+': data inválida ("'+txt(k)+'"). Use dd/mm/aaaa.'); return null; } if(x.v && x.v>ctx.hoje){ E.push(rot+': data no futuro ('+fmtTxt(x.v)+').'); return null; } return x.v; };
+  const nota=txt('nota').replace(/\.0+$/,'');
+  if(!nota) E.push('Nota não informada.');
+  else if(ctx.notasSistema && ctx.notasSistema.has(pdNorm(nota))) E.push('A nota '+nota+' já existe no sistema.');
+  else if(ctx.notasArquivo && ctx.notasArquivo.has(pdNorm(nota))) E.push('A nota '+nota+' está repetida na planilha.');
+  const tipo=pdImpMatch(r.tipo,Object.keys(TIPOS_SOLICITACAO));
+  if(!txt('tipo')) E.push('Tipo de solicitação não informado.'); else if(!tipo) E.push('Tipo de solicitação "'+txt('tipo')+'" não reconhecido.');
+  const abertura=dt('abertura','Data de abertura'); if(!txt('abertura')) E.push('Data de abertura não informada.');
+  const municipio=pdImpMatch(r.municipio,MUNICIPIOS_ARLAG);
+  if(!txt('municipio')) E.push('Município não informado.'); else if(!municipio) E.push('Município "'+txt('municipio')+'" não é da ARLAG.');
+  const org=pdImpSimNao(r.orgaoPublico); if(org===null) E.push('Órgão público: use Sim ou Não.');
+  let mat=pdImpSimNao(r.matricula); if(mat===null) E.push('Matrícula apresentada: use Sim, Não ou Não se aplica.');
+  if(tipo && !pedidoExigeMatricula({tipoSolicitacao:tipo})){ if(mat) W.push('Matrícula ignorada: '+tipo+' é obra Celesc.'); mat=null; }
+  let acao=null;
+  if(txt('acao')){ acao=pdImpMatch(r.acao,ACOES_ANALISTA); if(!acao) E.push('Ação do analista "'+txt('acao')+'" não reconhecida.'); }
+  const enviado=acao==='Enviado para Projeto';
+  const enc=dt('encaminhamento','Data de encaminhamento'), ret=dt('retorno','Data de retorno do projetista');
+  let dataAcao=dt('dataAcao','Data da ação do analista');
+  let projetista=txt('projetista')||null, equipRef=null, escopo=txt('escopo')||'';
+  if(enviado){
+    if(!projetista) E.push('Enviado para Projeto sem projetista.');
+    else { const pj=pdImpMatch(projetista,PROJETISTAS_PEDIDO); if(pj) projetista=pj; else W.push('Projetista "'+projetista+'" não está na lista do sistema (importado como escrito).'); }
+    if(!enc && !E.some(e=>/encaminhamento/.test(e))) E.push('Enviado para Projeto sem a data de encaminhamento ao projetista.');
+    if(mat==='nao') E.push('Enviado para Projeto com matrícula "Não" apresentada.');
+    else if(mat==='' && tipo && pedidoExigeMatricula({tipoSolicitacao:tipo})) W.push('Matrícula apresentada não informada.');
+    if(txt('equipRef')){ const n=parseInt(txt('equipRef').replace(/\D/g,''),10); if(isNaN(n)) E.push('Equipamento de referência inválido ("'+txt('equipRef')+'").'); else equipRef=n; }
+    else W.push('Sem equipamento de referência (preencher depois no pedido).');
+    if(!escopo) W.push('Sem escopo do projeto (preencher depois no pedido).');
+    if(abertura && enc && enc<abertura) E.push('Encaminhamento ao projetista antes da abertura.');
+    if(enc && ret && ret<enc) E.push('Retorno do projetista antes do encaminhamento.');
+    if(!dataAcao) dataAcao=enc;
+  } else {
+    if(projetista||enc||ret||txt('equipRef')||escopo) W.push('Dados de projeto ignorados: a ação não é "Enviado para Projeto".');
+    projetista=null; escopo='';
+    if(acao && !dataAcao){ dataAcao=abertura; if(abertura) W.push('Data da ação não informada: usada a data de abertura.'); }
+  }
+  const motivo=txt('motivoCanc')||null;
+  if((acao==='Cancelado'||acao===ACAO_DESPACHO_CANC) && !motivo) E.push('"'+acao+'" sem o motivo do cancelamento.');
+  if(abertura && dataAcao && dataAcao<abertura) E.push('Data da ação do analista antes da abertura.');
+  const m34=dt('m34','Medida 34');
+  if(m34 && abertura && m34<abertura) E.push('Medida 34 ativa desde antes da abertura.');
+  const dados={
+    nota, tipoSolicitacao:tipo, tipoPedido:tipo?TIPOS_SOLICITACAO[tipo].tipoPedido:'', dataAberturaPedido:abertura, municipio,
+    flagOrgaoPublico:org==='sim', matriculaApresentada:mat, acaoAnalista:acao||'', dataAcaoAnalista:acao?dataAcao:null,
+    projetista:enviado?projetista:null, dataEncaminhamentoProjetista:enviado?enc:null, dataRetornoProjetista:enviado?ret:null,
+    equipamentoRef:enviado?equipRef:null, escopoProjeto:enviado?escopo:'',
+    motivoCancelamento:(acao==='Cancelado'||acao===ACAO_DESPACHO_CANC)?motivo:null,
+    medida34Analista:m34?[{inicio:m34, fim:null, motivo:'Importado da planilha', registradoPor:null}]:[],
+    obs:txt('obs'),
+  };
+  if(acao===ACAO_DESPACHO_CANC) dados.cancelamentoDespacho={despachadoEm:dataAcao, despachadoPor:null, efetivadoEm:null, efetivadoPor:null};
+  return {erros:E, avisos:W, dados};
 }
 // ── PURE-LOGIC-END ───────────────────────────────────
 
@@ -12007,6 +12472,9 @@ function pdAlertasHtml(p){
   if(checklistTemPendencia(p)) a.push('<span style="color:#EF4444;font-weight:700">⚠️ Pendência Documental</span>');
   if(reanaliseAberta(p)) a.push('<span style="color:#3B82F6;font-weight:700">📄 '+analiseDocNome(reanaliseAberta(p))+'</span>');
   if(revisaoEnquadramentoPendente(p)) a.push('<span style="color:#F59E0B;font-weight:700">⚠️ Revisar enquadramento</span>');
+  if(enquadradoSemDocumental(p)) a.push('<span style="color:#F59E0B;font-weight:700">📑 Enquadrado sem análise doc.'+(documentalIncompleta(p).length?'':' (concluída depois)')+'</span>');
+  if(destinoTipo(p)==='carteira') a.push('<span style="color:#3B82F6;font-weight:700">📦 Carteira ('+pdEsc(p.destino.usc)+' USC)</span>');
+  if(destinoTipo(p)==='obra') a.push('<span style="color:#22C55E;font-weight:700">🏗️ Obra '+pdEsc(p.destino.obraNumero||'')+'</span>');
   if(orgaosPendentes(p).length) a.push('<span style="color:#8B5CF6;font-weight:700">🏛️ Órgão: '+orgaosPendentes(p).join(', ')+'</span>');
   if(campoPendente(p)) a.push('<span style="color:#06B6D4;font-weight:700">📍 Verif. em campo</span>');
   if(p.reprojetoPendente) a.push('<span style="color:#F97316;font-weight:700">♻️ Reprojeto</span>');
@@ -12032,6 +12500,8 @@ function pdPassaVista(it,v){
   if(v==='campo') return campoPendente(p);
   if(v==='m34') return medida34Ativa(p);
   if(v==='pendDoc') return checklistTemPendencia(p);
+  if(v==='semDoc') return enquadradoSemDocumental(p);
+  if(v==='comPend') return pedidoComPendenciaDestino(p);
   if(v==='analista15') return prazoAnalistaInfo(p).tipo==='vencido';
   if(v==='preAnalise') return preAnalisePendente(p);
   if(v==='pagar') return pagamentosPendentes(p).length>0;
@@ -12093,6 +12563,7 @@ function pdMontaEsqueleto(cont){
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         ${gerente?'<button class="btn btn-secondary btn-sm" onclick="pdAbrirParams()">⚙️ Parâmetros</button>':''}
         ${gerente?'<button class="btn btn-secondary btn-sm" onclick="openChecklistConfigModal()">⚙️ Configurar Checklist</button>':''}
+        ${podeCriar?'<button class="btn btn-secondary btn-sm" onclick="pdImpAbrir()">📥 Importar planilha</button>':''}
         ${podeCriar?'<button class="btn btn-primary btn-sm" onclick="openPedidoModal()">+ Novo Pedido</button>':''}
       </div>
     </div>
@@ -12117,14 +12588,21 @@ function pdMontaEsqueleto(cont){
       <button class="btn btn-secondary btn-sm" onclick="pdLimparFiltros()">Limpar</button>
       <span id="pdContagem" style="font-size:11px;color:var(--muted)"></span>
     </div>
-    <div style="overflow-x:auto">
-      <table style="width:100%;border-collapse:collapse;font-size:12px">
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 8px">
+      <span style="font-size:11px;color:var(--muted)">Visão:</span>
+      <button type="button" id="pdModoTab" class="btn btn-sm btn-primary" onclick="pdSetModo('tabela')">📋 Tabela</button>
+      <button type="button" id="pdModoQua" class="btn btn-sm btn-secondary" onclick="pdSetModo('quadro')">🗂️ Quadro</button>
+      <button type="button" class="btn btn-sm btn-secondary" style="margin-left:auto" onclick="pdExportarLista()">📊 Exportar Excel (filtro atual)</button>
+    </div>
+    <div id="pdQuadro" style="display:none"></div>
+    <div id="pdTabelaWrap" style="overflow-x:auto">
+      <table id="pdTabela" style="width:100%;border-collapse:collapse;font-size:12px">
         <thead><tr style="background:var(--surface2)">
-          <th style="padding:8px;text-align:left">Nota / Solicitação</th>
-          <th style="padding:8px;text-align:left">Município / Gerente</th>
-          <th style="padding:8px;text-align:left">Etapa atual</th>
-          <th style="padding:8px;text-align:left">Quem precisa agir agora</th>
-          <th style="padding:8px;text-align:left">Data limite (orçamento)</th>
+          <th data-col="nota" onclick="pdOrdenarPor('nota')" style="padding:8px;text-align:left;cursor:pointer">Nota / Solicitação<span class="pdSeta"> ↕</span> <span onclick="event.stopPropagation();pdOrdenarPor('estrelas')" title="Ordenar por cobranças" style="cursor:pointer">⭐</span></th>
+          <th data-col="municipio" onclick="pdOrdenarPor('municipio')" style="padding:8px;text-align:left;cursor:pointer">Município / Gerente<span class="pdSeta"> ↕</span></th>
+          <th data-col="status" onclick="pdOrdenarPor('status')" style="padding:8px;text-align:left;cursor:pointer">Etapa atual<span class="pdSeta"> ↕</span></th>
+          <th data-col="acoes" onclick="pdOrdenarPor('acoes')" style="padding:8px;text-align:left;cursor:pointer">Quem precisa agir agora<span class="pdSeta"> ↕</span></th>
+          <th data-col="prazo" onclick="pdOrdenarPor('prazo')" style="padding:8px;text-align:left;cursor:pointer">Data limite (orçamento)<span class="pdSeta"> ↕</span></th>
         </tr></thead>
         <tbody id="pdListaBody"></tbody>
       </table>
@@ -12163,10 +12641,16 @@ function pdRenderLista(){
     card('filaDoc','Fila análise doc.','#3B82F6')+card('reanalise','Fila #Analise2+','#3B82F6')+
     card('orgaos','Órgãos compet.','#8B5CF6')+card('campo','Verif. campo','#06B6D4')+
     card('analista15','Analista > '+(pedidosParams.prazoAnalistaDias||15)+' d','#EF4444')+card('preAnalise','Pré-análise','#3B82F6')+card('pagar','Projeto a pagar','#F59E0B')+
-    card('m34','Medida 34','#F59E0B')+card('pendDoc','Pend. documental','#EF4444')+card('todos','Todos','#888');
-  let lista=todos.filter(it=>pdPassaVista(it,_pdF.vista)&&pdPassaFiltros(it));
+    card('m34','Medida 34','#F59E0B')+card('pendDoc','Pend. documental','#EF4444')+card('semDoc','Enq. sem análise doc.','#F59E0B')+card('comPend','Com pendência (sem destino)','#EF4444')+card('todos','Todos','#888');
+  // no Quadro, "Em andamento" mostra também os concluídos (eles têm coluna própria, recolhida)
+  const vistaEf=(_pdModo==='quadro' && _pdF.vista==='ativos')?'todos':_pdF.vista;
+  let lista=todos.filter(it=>pdPassaVista(it,vistaEf)&&pdPassaFiltros(it));
   lista=pdOrdena(lista);
+  if(_pdSort) lista=pdOrdenaTabela(lista,_pdSort);
+  _pdListaAtual=lista;
   const ct=document.getElementById('pdContagem'); if(ct) ct.textContent=lista.length+' pedido(s)';
+  pdAtualizaCabecalho();
+  if(_pdModo==='quadro'){ pdRenderQuadro(lista); return; }
   body.innerHTML=lista.map(it=>{
     const p=it.p, g=gerenteDoMunicipio(p.municipio), cor=pdCorPrazo(it.prazo);
     return `<tr style="cursor:pointer;border-bottom:1px solid var(--border);border-left:4px solid ${cor}" onclick="openPedidoModal('${p.id}')">
@@ -12472,8 +12956,9 @@ window.toggleChecklistConcluido=async function(){
     refreshChecklistSection(np); pdRefreshLeve(np); pdArRefreshFeedback();
   }catch(e){ console.error(e); toast('Erro ao atualizar checklist.','err'); }
 };
-window.salvarAcompanhamentoChecklist=async function(){
-  const btn=document.getElementById('btnSalvarChecklist');
+window.salvarAcompanhamentoChecklist=async function(btnId){
+  btnId=btnId||'btnSalvarChecklist';
+  const btn=document.getElementById(btnId), btnTxt=btn.textContent;
   btn.disabled=true; btn.textContent='Salvando…';
   try{
     const id=document.getElementById('pedidoId').value;
@@ -12500,7 +12985,7 @@ window.salvarAcompanhamentoChecklist=async function(){
     _apDraft=apMesclar(np.analiseProjeto); _apDirty=false;
     pdRenderAnaliseProjeto(); pdRenderPreAnalise(); pdRefreshLeve(np);
   }catch(e){ console.error(e); toast('Erro ao salvar.','err'); }
-  finally{ const b=document.getElementById('btnSalvarChecklist'); if(b){ b.disabled=false; b.textContent='Salvar Acompanhamento'; } }
+  finally{ const b=document.getElementById(btnId); if(b){ b.disabled=false; b.textContent=btnTxt; } }
 };
 
 // ── Configuração do checklist (Gerente) ────────────────
@@ -12614,12 +13099,12 @@ function arTituloH(t){ return `<div style="font-size:11px;font-weight:800;margin
 
 window.pdArSet=function(path,val,rerender){
   pdSetPath(_arDraft,path,val); _arDirty=true;
-  if(rerender) pdRenderAnaliseRural(); else pdArRefreshFeedback();
+  if(rerender){ pdRenderAnaliseRural(); pdRenderTerceiros(); } else pdArRefreshFeedback();
 };
 window.pdArSetList=function(path,i,val){ const l=pdGetPath(_arDraft,path); l[i]=val; _arDirty=true; pdArRefreshFeedback(); };
 window.pdArListAdd=function(path){ const l=pdGetPath(_arDraft,path); l.push(''); _arDirty=true; pdRenderAnaliseRural(); };
-window.pdArTercAdd=function(){ _arDraft.terceiros.autorizacoes.push(arTercVazio()); _arDirty=true; pdRenderAnaliseRural(); };
-window.pdArTercDel=function(i){ const l=_arDraft.terceiros.autorizacoes; l.splice(i,1); if(!l.length) l.push(arTercVazio()); _arDirty=true; pdRenderAnaliseRural(); };
+window.pdArTercAdd=function(){ _arDraft.terceiros.autorizacoes.push(arTercVazio()); _arDirty=true; pdRenderAnaliseRural(); pdRenderTerceiros(); };
+window.pdArTercDel=function(i){ const l=_arDraft.terceiros.autorizacoes; l.splice(i,1); if(!l.length) l.push(arTercVazio()); _arDirty=true; pdRenderAnaliseRural(); pdRenderTerceiros(); };
 window.pdArListDel=function(path,i){ const l=pdGetPath(_arDraft,path); l.splice(i,1); if(!l.length) l.push(''); _arDirty=true; pdRenderAnaliseRural(); };
 
 function pdRenderAnaliseRural(){
@@ -12631,37 +13116,11 @@ function pdRenderAnaliseRural(){
   const justOpts=[['','— selecione —'],...just.map(j=>[j,j]),['__OUTRO__','Outro (escrever)']];
   const areaN=parseFloat(String(m.areaHa).replace(',','.'));
   const defT=p.analiseProjeto?.terceiros;
-  let blocoTerc;
-  if(defT==='sim'){
-    const confrL=(m.confrontantes||[]).map(x=>String(x).trim()).filter(Boolean);
-    blocoTerc=`<div style="font-size:11px;color:var(--muted);margin-bottom:6px">Registre <b>uma autorização por pessoa</b> (podem ser várias). O sistema compara cada nome com os confrontantes da matrícula e avisa quando não bate.</div>`
-      +(t.autorizacoes||[]).map((x,ix)=>{
-        const nome=String(x.nome||'').trim();
-        const bate=nome&&confrL.length?confrL.some(c=>pdMatchNome(c,nome)):null;
-        const selo=bate===null?'':(bate?'<span style="color:#22C55E;font-size:10px;font-weight:700">✅ nome confere com um confrontante</span>':'<span style="color:#F59E0B;font-size:10px;font-weight:700">⚠️ nome não bate com nenhum confrontante</span>');
-        return `<div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:8px">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;gap:8px;flex-wrap:wrap"><b style="font-size:11px">Autorização de terceiros ${ix+1}</b>${selo}${ro?'':`<button type="button" class="btn btn-danger btn-sm" onclick="pdArTercDel(${ix})">🗑️</button>`}</div>
-          <div class="fg-grid">
-            ${arFieldH('Nome de quem autorizou',`<input type="text" value="${pdEsc(x.nome)}" ${ro?'disabled':''} placeholder="Nome" onchange="pdArSet('terceiros.autorizacoes.${ix}.nome',this.value,true)" style="width:100%">`)}
-            ${arFieldH('O nome está legível / assinado?',arSelH('terceiros.autorizacoes.'+ix+'.nomeVisivel',x.nomeVisivel,AR_YN,ro))}
-            ${arFieldH('Está com nº de matrícula?',arSelH('terceiros.autorizacoes.'+ix+'.matriculaPreenchida',x.matriculaPreenchida,AR_YN,ro))}
-            ${x.matriculaPreenchida==='sim'?arFieldH('Nº da matrícula do terceiro',arInpH('terceiros.autorizacoes.'+ix+'.matricula',x.matricula,'Nº',ro)):'<div></div>'}
-            ${arFieldH('Localidade da autorização',arInpH('terceiros.autorizacoes.'+ix+'.localidade',x.localidade,'Localidade',ro))}
-          </div></div>`; }).join('')
-      +(ro?'':`<button type="button" class="btn btn-secondary btn-sm" onclick="pdArTercAdd()">+ Adicionar autorização de terceiros</button>`)
-      +`
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px">
-      <span>${p.terceirosConferido?'<span style="color:#22C55E;font-weight:700">✅ Terceiros conferidos'+(p.terceirosConferidoEm?' em '+fmtTxt(p.terceirosConferidoEm):'')+'</span>':'<span style="color:#F59E0B">⏳ Conferência de terceiros pendente</span>'}</span>
-      ${ro?'':`<button type="button" class="btn btn-secondary btn-sm" onclick="pdArSalvar('${p.terceirosConferido?'terc_reabrir':'terc_concluir'}')">${p.terceirosConferido?'Reabrir conferência de terceiros':'Concluir conferência de terceiros'}</button>`}
-    </div>`;
-  } else {
-    blocoTerc=`<div style="padding:10px;border:1px dashed var(--border);border-radius:8px;font-size:12px;color:var(--muted)">
-      ${defT==='nao'?'O Gerente definiu que <b>não</b> é necessária autorização de passagem de terceiros.':'Não definido ainda se será necessário autorização de passagem de terceiros. Aguardando o retorno do projeto (análise do Gerente).'}</div>`;
-  }
-  if(pdEhGerente()){
-    blocoTerc=`<div class="fg" style="max-width:340px;margin-bottom:8px"><label>Definição do Gerente: é necessária autorização de terceiros?</label>
-      <select onchange="pdDefinirTerceiros(this.value)" style="width:100%"><option value="" ${!defT?'selected':''}>Não definido ainda</option><option value="sim" ${defT==='sim'?'selected':''}>Sim, é necessária</option><option value="nao" ${defT==='nao'?'selected':''}>Não é necessária</option></select></div>`+blocoTerc;
-  }
+  // Bloco 3 na #Analise1: OPCIONAL — registra a autorização de terceiro que o cliente já apresentou.
+  // A conferência exigida pelo Gerente acontece na seção ④ (depois da análise do projeto).
+  const roTerc=roT || !!p.analiseDocumentalConcluida;
+  let blocoTerc=`<div style="font-size:11px;color:var(--muted);margin-bottom:6px">Opcional: se o cliente já apresentou autorização de passagem de terceiro (de quem não é dono da matrícula), registre aqui. ${defT==='sim'?'<b>O Gerente exigiu a autorização — a conferência é feita na seção ④.</b>':(defT==='nao'?'O Gerente definiu que não é necessária.':'A necessidade é definida pelo Gerente na análise do projeto.')}</div>`
+    +pdTercFormHtml(t,(m.confrontantes||[]).map(x=>String(x).trim()).filter(Boolean),roTerc);
   ro = roT || !!p.analiseDocumentalConcluida;
   const concl=p.analiseDocumentalConcluida
     ?`<span style="color:#22C55E;font-weight:700">✅ #Analise1 concluída em ${fmtTxt(p.analiseDocumentalEm)}${p.analiseDocumentalPor?' por '+pdEsc(p.analiseDocumentalPor):''} · fechada</span><div style="font-size:10px;color:var(--muted)">Documento novo? Abra a próxima análise na seção 📄 Análises documentais.</div>`
@@ -12690,7 +13149,7 @@ function pdRenderAnaliseRural(){
         +arFieldH('Está com nome legível e assinatura?',arSelH('solicitante.nomeLegivel',s.nomeLegivel,AR_YN,ro))
         +arFieldH('Quem assinou (nomes) — usado para conferir com os donos da matrícula',arListH('solicitante.assinantes',s.assinantes,'Assinante',ro),true):''}
     </div>
-    ${arTituloH('3. Autorização de passagem — terceiros')}
+    ${arTituloH('3. Autorização de passagem — terceiros (opcional na #Analise1)')}
     ${blocoTerc}
     ${arTituloH('4. Ambiental / construtivo')}
     <div class="fg-grid">
@@ -12712,8 +13171,8 @@ function pdRenderAnaliseRural(){
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:12px">
       <span id="arStatusLinha">${concl}</span>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button type="button" class="btn btn-secondary btn-sm" onclick="pdArCopiar()">📋 Copiar feedback</button>
-        ${roT?'':`${(!p.analiseDocumentalConcluida||defT==='sim')?`<button type="button" class="btn btn-secondary btn-sm" onclick="pdArSalvar('rascunho')">💾 Salvar</button>`:''}
+        ${pdBotoesCopiar('pdArCopiar')}
+        ${roT?'':`${!p.analiseDocumentalConcluida?`<button type="button" class="btn btn-secondary btn-sm" onclick="pdArSalvar('rascunho')">💾 Salvar</button>`:''}
         ${p.analiseDocumentalConcluida?'':`<button type="button" class="btn btn-primary btn-sm" onclick="pdArSalvar('concluir')">Concluir #Analise1</button>`}`}
       </div>
     </div>`;
@@ -12726,11 +13185,9 @@ function pdArRefreshFeedback(){
   const ic={erro:['❌','#EF4444'],aviso:['⚠️','#F59E0B'],ok:['✅','#22C55E']};
   box.innerHTML=itens.map(i=>`<div style="display:flex;gap:6px;padding:4px 0;font-size:12px;color:${ic[i.n][1]}"><span>${ic[i.n][0]}</span><span>${pdEsc(i.t)}</span></div>`).join('');
 }
-window.pdArCopiar=async function(){
+window.pdArCopiar=async function(modo){
   const p=_pdAtual(); if(!p) return;
-  const txt=arFeedbackTexto(p,arGerarFeedback(p,_arDraft));
-  try{ await navigator.clipboard.writeText(txt); toast('Feedback copiado!'); }
-  catch(e){ prompt('Copie o feedback abaixo:',txt); }
+  await pdCopiarTexto(arFeedbackTexto(p,arGerarFeedback(p,_arDraft)), modo);
 };
 
 window.pdDefinirTerceiros=async function(v){
@@ -12739,8 +13196,9 @@ window.pdDefinirTerceiros=async function(v){
     const ap={...(p.analiseProjeto||{}),terceiros:v};
     const np=await pdSave(p.id,{analiseProjeto:ap}, 'Gerente definiu autorização de terceiros: '+(v==='sim'?'NECESSÁRIA':v==='nao'?'não necessária':'não definido'));
     _apDraft.terceiros=v;
-    refreshChecklistSection(np); pdRenderAnaliseRural(); pdRenderAnaliseProjeto(); pdRefreshLeve(np);
-    toast(v==='sim'?'Autorização de terceiros marcada como necessária — liberada para conferência.':'Definição salva.');
+    const np2=v==='sim'?await pdTercAplicarAuto(np):np;
+    refreshChecklistSection(np2); pdRenderAnaliseRural(); pdRenderAnaliseProjeto(); pdRenderTerceiros(); pdRefreshLeve(np2);
+    if(v==='sim' && !np2.terceirosConferido) toast('Autorização de terceiros exigida — a conferência ④ ficou pendente para o Adm_ODI / Estagiário.','warn'); else if(v!=='sim') toast('Definição salva.');
   }catch(e){ console.error(e); toast('Erro ao salvar definição.','err'); }
 };
 
@@ -12760,19 +13218,172 @@ window.pdArSalvar=async function(modo){
     changes.feedbackDocumental=arFeedbackTexto({...p,...changes},arGerarFeedback({...p,...changes},d));
     // #Analise1: registra a fotografia das pendências (vermelhas = pendência; amarelas = observação)
     changes.analisesDoc=[analiseDoc1({...p,...changes}, d, pdHojeStr(), me.nome)];
+    if(p.dataEnquadramento) changes.revisaoEnquadramento={pendente:true, motivo:'#Analise1 concluída depois do enquadramento (classificação: '+(changes.classificacaoPonto||'não definida')+')', desde:pdHojeStr()};
     ev='#Analise1 concluída'; det=(det?det+' · ':'')+changes.analisesDoc[0].novas.filter(i=>i.nivel==='erro').length+' pendência(s), '+changes.analisesDoc[0].novas.filter(i=>i.nivel!=='erro').length+' observação(ões)';
   } else if(modo==='terc_concluir'){
     changes.terceirosConferido=true; changes.terceirosConferidoEm=pdHojeStr(); ev='Conferência de autorização de terceiros concluída';
+    // registra o resultado (pendências / pontos de atenção) na situação documental — sem prazo novo
+    changes.conferenciaTerceiros=conferenciaTerceirosNova({...p,...changes}, d, pdHojeStr(), me.nome||'');
+    { const pt=changes.conferenciaTerceiros.pontos; det=(det?det+' · ':'')+pt.filter(i=>i.nivel==='erro').length+' pendência(s), '+pt.filter(i=>i.nivel!=='erro').length+' ponto(s) de atenção'; }
   } else if(modo==='terc_reabrir'){
     changes.terceirosConferido=false; ev='Conferência de autorização de terceiros reaberta';
   }
   try{
     const np=await pdSave(p.id,changes,ev,det);
     _arDraft=arMesclar(np.analiseRural); _arDirty=false;
-    pdRenderAnaliseRural(); pdRefreshLeve(np);
-    if(modo==='concluir') pdRenderReanalise();
+    pdRenderAnaliseRural(); pdRenderTerceiros(); pdRefreshLeve(np);
+    if(modo==='concluir'||modo==='terc_concluir') pdRenderReanalise();
     toast(modo==='concluir'?'#Analise1 concluída!':(modo==='rascunho'?'Análise salva.':'Atualizado.'));
   }catch(e){ console.error(e); toast('Erro ao salvar a análise documental.','err'); }
+};
+
+// Formulário das autorizações de terceiros (usado no bloco 3 da #Analise1 e na seção ④). Grava em analiseRural.terceiros.
+function pdTercFormHtml(t,confrL,ro){
+  const auts=(t&&t.autorizacoes)||[];
+  if(ro && !arTercPreenchidas(t).length) return '<div style="font-size:12px;color:var(--muted)">Nenhuma autorização de terceiros registrada.</div>';
+  return auts.map((x,ix)=>{
+    const nome=String(x.nome||'').trim();
+    const bate=nome&&confrL.length?confrL.some(c=>pdMatchNome(c,nome)):null;
+    const selo=!nome?'':(!confrL.length?'<span style="color:#F59E0B;font-size:10px;font-weight:700">⚠️ matrícula sem confrontantes para comparar</span>'
+      :(bate?'<span style="color:#22C55E;font-size:10px;font-weight:700">✅ nome confere com um confrontante</span>':'<span style="color:#F59E0B;font-size:10px;font-weight:700">⚠️ nome não bate com nenhum confrontante</span>'));
+    return `<div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;gap:8px;flex-wrap:wrap"><b style="font-size:11px">Autorização de terceiros ${ix+1}</b>${selo}${ro?'':`<button type="button" class="btn btn-danger btn-sm" onclick="pdArTercDel(${ix})">🗑️</button>`}</div>
+      <div class="fg-grid">
+        ${arFieldH('Nome de quem autorizou',`<input type="text" value="${pdEsc(x.nome)}" ${ro?'disabled':''} placeholder="Nome" onchange="pdArSet('terceiros.autorizacoes.${ix}.nome',this.value,true)" style="width:100%">`)}
+        ${arFieldH('O nome está legível / assinado?',arSelH('terceiros.autorizacoes.'+ix+'.nomeVisivel',x.nomeVisivel,AR_YN,ro))}
+        ${arFieldH('Está com nº de matrícula?',arSelH('terceiros.autorizacoes.'+ix+'.matriculaPreenchida',x.matriculaPreenchida,AR_YN,ro))}
+        ${x.matriculaPreenchida==='sim'?arFieldH('Nº da matrícula do terceiro',arInpH('terceiros.autorizacoes.'+ix+'.matricula',x.matricula,'Nº',ro)):'<div></div>'}
+        ${arFieldH('Localidade da autorização',arInpH('terceiros.autorizacoes.'+ix+'.localidade',x.localidade,'Localidade',ro))}
+      </div></div>`; }).join('')
+    +(ro?'':`<button type="button" class="btn btn-secondary btn-sm" onclick="pdArTercAdd()">+ Adicionar autorização de terceiros</button>`);
+}
+
+// ══════════════════════════════════════════════════════
+//  ④ CONFERÊNCIA COMPLEMENTAR — autorização de passagem de terceiros (Adm_ODI / Estagiário)
+//  Aparece quando o Gerente exige na análise do projeto. Prazo = data limite do pedido (enquadramento).
+//  Não bloqueia o enquadramento. Se ficar pendência, ela entra na #Analise2 para ser reconferida.
+// ══════════════════════════════════════════════════════
+function pdRenderTerceiros(){
+  const p=_pdAtual(); const sec=document.getElementById('pdSecTerceiros'), body=document.getElementById('pdTerceirosBody'); if(!sec||!body) return;
+  const vis=!!p && pedidoEhRural(p) && p.acaoAnalista==='Enviado para Projeto' && (terceirosNecessarios(p) || (pdEhGerente() && !!p.validacaoGerenteOk));
+  sec.style.display=vis?'':'none'; if(!vis){ body.innerHTML=''; return; }
+  const ger=pdEhGerente(), ed=arPodeEditar(), defT=p.analiseProjeto?.terceiros;
+  const sumario=document.getElementById('pdTerceirosTit');
+  if(sumario) sumario.innerHTML='④ Conferência complementar — autorização de passagem de terceiros'+(terceirosConferenciaPendente(p)?' <span style="color:#EF4444">· PENDENTE</span>':(terceirosVerificacaoGerentePendente(p)?' <span style="color:#F59E0B">· verificar com o cliente</span>':''));
+  let h='';
+  if(ger) h+=`<div class="fg" style="max-width:360px;margin-bottom:8px"><label>Definição do Gerente: é necessária autorização de terceiros?</label>
+    <select onchange="pdDefinirTerceiros(this.value)" style="width:100%"><option value="" ${!defT?'selected':''}>Não definido ainda</option><option value="sim" ${defT==='sim'?'selected':''}>Sim, é necessária</option><option value="nao" ${defT==='nao'?'selected':''}>Não é necessária</option></select></div>`;
+  if(!terceirosNecessarios(p)){ body.innerHTML=h+'<div style="font-size:12px;color:var(--muted)">Só é preciso conferir quando o Gerente exige a autorização na análise do projeto.</div>'; return; }
+  const lim=prazoLimitePedido(p), dias=lim?diff(pdHojeStr(),lim):null;
+  h+=`<div style="font-size:11px;color:var(--muted);margin-bottom:8px">Exigida pelo Gerente na análise do projeto. Prazo: <b>até ${fmtTxt(lim)}</b> (data limite do enquadramento)${dias!=null?(dias<0?' — <b style="color:#EF4444">vencido há '+Math.abs(dias)+' d</b>':' — faltam '+dias+' d'):''}. Não bloqueia o enquadramento; se ficar pendência, ela entra na próxima análise documental.</div>`;
+  const ct=p.conferenciaTerceiros;
+  if(p.terceirosConferido && ct){
+    h+=`<div style="padding:8px 10px;border-radius:8px;border:1px solid rgba(34,197,94,.45);background:rgba(34,197,94,.06);font-size:12px">
+      <b style="color:#22C55E">✅ ${ct.auto?'Concluída automaticamente: a autorização já tinha sido registrada na #Analise1':'Conferida'}</b> em ${fmtTxt(ct.concluidaEm)}${ct.por?' por '+pdEsc(ct.por):''}
+      ${(ct.pontos||[]).length?(ct.pontos||[]).map(i=>`<div style="padding:1px 0">${pdAdItemHtml(i)}</div>`).join(''):'<div style="color:#22C55E">Sem pendências nem pontos de atenção.</div>'}</div>`;
+    const vg=ct.verificacaoGerente;
+    if(ct.auto && vg){
+      if(vg.pendente){
+        h+=`<div style="margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(245,158,11,.6);background:rgba(245,158,11,.08);font-size:12px">
+          ⚠️ <b>Gerente:</b> a autorização foi apresentada <b>antes de o projeto ser feito</b>. Verifique com o cliente se ela é da <b>pessoa correta</b> (de quem a rede realmente atravessa).
+          ${ger?`<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><input type="text" id="pdTercVerifObs" placeholder="O que foi confirmado com o cliente (opcional)" style="flex:1;min-width:200px">
+            <button type="button" class="btn btn-primary btn-sm" onclick="pdTercVerificado()">Verificado com o cliente</button></div>`:'<div style="font-size:11px;color:var(--muted);margin-top:4px">Aguardando o Gerente verificar com o cliente.</div>'}</div>`;
+      } else {
+        h+=`<div style="margin-top:6px;font-size:11px;color:var(--muted)">Gerente verificou com o cliente em ${fmtTxt(vg.feitaEm)}${vg.por?' ('+pdEsc(vg.por)+')':''}${vg.obs?' — '+pdEsc(vg.obs):''}.</div>`;
+      }
+    }
+    if(ed) h+=`<div style="margin-top:8px"><button type="button" class="btn btn-secondary btn-sm" onclick="pdArSalvar('terc_reabrir')">Reabrir conferência</button></div>`;
+    body.innerHTML=h; return;
+  }
+  // pendente: formulário + comparação automática
+  const d=_arDraft||arMesclar(p.analiseRural);
+  const confrL=(d.matricula.confrontantes||[]).map(x=>String(x).trim()).filter(Boolean);
+  h+=`<div style="padding:8px 10px;border-radius:8px;border:1px solid rgba(239,68,68,.5);background:rgba(239,68,68,.06);font-size:12px;margin-bottom:8px">🔎 <b>Conferência pendente</b> — Adm_ODI / Estagiário: registre e confira a(s) autorização(ões) de passagem de terceiros.${confrL.length?' Confrontantes da matrícula: '+confrL.map(pdEsc).join(', ')+'.':' A matrícula não tem confrontantes registrados (vira ponto de atenção).'}</div>`;
+  h+=pdTercFormHtml(d.terceiros,confrL,!ed);
+  const fb=arPontosTerceiros(p,d);
+  h+=`<div style="margin-top:8px"><div style="font-size:11px;font-weight:700">Resultado da comparação (prévia):</div>${fb.length?fb.map(i=>`<div style="font-size:12px;padding:1px 0">${pdAdItemHtml(i)}</div>`).join(''):'<div style="font-size:12px;color:#22C55E">Sem pendências nem pontos de atenção.</div>'}</div>`;
+  if(ed) h+=`<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">
+      <button type="button" class="btn btn-secondary btn-sm" onclick="pdArSalvar('rascunho')">💾 Salvar</button>
+      <button type="button" class="btn btn-primary btn-sm" onclick="pdArSalvar('terc_concluir')">Concluir conferência</button></div>`;
+  else h+='<div style="font-size:11px;color:var(--muted);margin-top:8px">A conferência é feita por Adm_ODI, Estagiário ou Gerente.</div>';
+  body.innerHTML=h;
+}
+window.pdTercVerificado=async function(){
+  const p=_pdAtual(); if(!p||!pdEhGerente()||!terceirosVerificacaoGerentePendente(p)) return;
+  const obs=(document.getElementById('pdTercVerifObs')?.value||'').trim();
+  const ct={...p.conferenciaTerceiros, verificacaoGerente:{pendente:false, feitaEm:pdHojeStr(), por:me.nome||'', obs}};
+  try{ const np=await pdSave(p.id,{conferenciaTerceiros:ct},'Gerente verificou com o cliente a autorização de terceiros',obs); pdRenderTerceiros(); pdRefreshLeve(np); toast('Verificação registrada.'); }
+  catch(e){ console.error(e); toast('Erro ao registrar.','err'); }
+};
+// Gerente exigiu terceiros: se a autorização já veio na #Analise1, a ④ nasce concluída (com verificação do Gerente).
+async function pdTercAplicarAuto(p){
+  const ch=terceirosAutoConferencia(p, arMesclar(p.analiseRural), pdHojeStr(), me.nome||'');
+  if(!ch) return p;
+  const np=await pdSave(p.id,ch,'④ Conferência de terceiros concluída automaticamente (autorização já registrada na #Analise1)','Gerente deve verificar com o cliente se é da pessoa correta');
+  toast('A autorização de terceiros já tinha sido registrada na #Analise1: conferência concluída. Verifique com o cliente se é da pessoa correta.','warn');
+  return np;
+}
+
+// ── Feedback ao cliente (no enquadramento): o Gerente copia e confirma que repassou ──
+function pdFeedbackClienteHtml(p){
+  if(!p) return '';
+  const txt=feedbackClienteTexto(p), f=p.feedbackCliente, ger=pdEhGerente();
+  const mudou=!!(f && f.repassadoEm && f.texto!==txt);
+  return `<div style="margin-top:12px;padding:10px;border-radius:8px;border:1px solid var(--border);background:var(--surface2)">
+    <div style="font-size:11px;font-weight:800;margin-bottom:4px">📨 Feedback ao cliente <span style="font-weight:400;color:var(--muted)">(documental + órgãos competentes — "Copiar p/ SAP" para colar no SAP; "Copiar p/ Word" para documento ou e-mail)</span></div>
+    <div style="font-size:12px;white-space:pre-wrap;background:var(--surface);border-radius:6px;padding:8px">${pdEsc(txt)}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
+      ${pdBotoesCopiar('pdFeedbackCopiar')}
+      ${p.dataEnquadramento&&ger&&(!f||!f.repassadoEm||mudou)?`<button type="button" class="btn btn-primary btn-sm" onclick="pdFeedbackRepassado()">Confirmo que repassei ao cliente</button>`:''}
+      <span style="font-size:11px">${f&&f.repassadoEm?(mudou?`<span style="color:#F59E0B;font-weight:700">⚠️ O feedback mudou desde o último repasse (${fmtTxt(f.repassadoEm)}) — repasse de novo.</span>`:`<span style="color:#22C55E;font-weight:700">✅ Repassado ao cliente em ${fmtTxt(f.repassadoEm)}${f.por?' por '+pdEsc(f.por):''}</span>`):(p.dataEnquadramento?'<span style="color:#F59E0B">⏳ Ainda não repassado ao cliente</span>':'<span style="color:var(--muted)">Repasse após o enquadramento.</span>')}</span>
+    </div></div>`;
+}
+// Copia um feedback em dois formatos: 'sap' (texto em linhas de 72 colunas) ou 'word' (texto formatado).
+async function pdCopiarTexto(txt, modo){
+  if(!txt) return;
+  if(modo==='word'){
+    try{
+      if(!window.ClipboardItem) throw new Error('sem ClipboardItem');
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/html':new Blob([textoParaHtml(txt)],{type:'text/html'}),
+        'text/plain':new Blob([txt],{type:'text/plain'})})]);
+      toast('Copiado para Word/e-mail — cole com Ctrl+V.'); return;
+    }catch(e){ try{ await navigator.clipboard.writeText(txt); toast('Copiado (texto simples).'); }catch(e2){ prompt('Copie o texto abaixo:',txt); } return; }
+  }
+  const t=textoParaSap(txt);
+  try{ await navigator.clipboard.writeText(t); toast('Copiado para o SAP (linhas de '+SAP_LARGURA_LINHA+' colunas).'); }
+  catch(e){ prompt('Copie o texto abaixo:',t); }
+}
+function pdBotoesCopiar(fn, extraStyle){
+  const st=extraStyle?` style="${extraStyle}"`:'';
+  return `<button type="button" class="btn btn-secondary btn-sm"${st} onclick="${fn}('sap')" title="Texto em linhas de ${SAP_LARGURA_LINHA} colunas, sem caracteres especiais — para colar no editor de texto do SAP">📋 Copiar p/ SAP</button>
+    <button type="button" class="btn btn-secondary btn-sm"${st} onclick="${fn}('word')" title="Texto formatado (negrito e lista) — para colar no Word ou no e-mail">📄 Copiar p/ Word</button>`;
+}
+window.pdFeedbackCopiar=async function(modo){
+  const p=_pdAtual(); if(!p) return; await pdCopiarTexto(feedbackClienteTexto(p), modo);
+};
+window.pdFeedbackRepassado=async function(){
+  const p=_pdAtual(); if(!p||!pdEhGerente()) return;
+  const texto=feedbackClienteTexto(p);
+  try{ const np=await pdSave(p.id,{feedbackCliente:{repassadoEm:pdHojeStr(), por:me.nome||'', texto}},'Feedback repassado ao cliente',texto); toast('Repasse registrado.'); pdRefreshLeve(np); pdRenderFeedbackCanc(np); }
+  catch(e){ console.error(e); toast('Erro ao registrar.','err'); }
+};
+// Pedido cancelado: o feedback é o motivo do cancelamento (copiar e confirmar o repasse).
+function pdRenderFeedbackCanc(p){
+  const box=document.getElementById('pdFeedbackCancBox'); if(!box) return;
+  if(!p || computeStatusPedido(p)!=='Encerrado – Cancelado'){ box.style.display='none'; box.innerHTML=''; return; }
+  const f=p.feedbackCliente, txt=feedbackClienteTexto(p), ok=f&&f.repassadoEm&&f.texto===txt;
+  box.innerHTML=`<div style="padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);font-size:12px">
+    <b>📨 Feedback ao cliente (cancelamento)</b><div style="white-space:pre-wrap;margin:4px 0">${pdEsc(txt)}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${pdBotoesCopiar('pdFeedbackCopiar')}
+    ${ok?`<span style="color:#22C55E;font-weight:700">✅ Repassado em ${fmtTxt(f.repassadoEm)}${f.por?' por '+pdEsc(f.por):''}</span>`:(podeGerenciarPedidos()?`<button type="button" class="btn btn-primary btn-sm" onclick="pdFeedbackRepassadoCanc()">Confirmo que repassei ao cliente</button>`:'')}</div></div>`;
+  box.style.display='';
+}
+window.pdFeedbackRepassadoCanc=async function(){
+  const p=_pdAtual(); if(!p||!podeGerenciarPedidos()) return;
+  const texto=feedbackClienteTexto(p);
+  try{ const np=await pdSave(p.id,{feedbackCliente:{repassadoEm:pdHojeStr(), por:me.nome||'', texto}},'Feedback de cancelamento repassado ao cliente',texto); toast('Repasse registrado.'); pdRenderFeedbackCanc(np); pdRefreshLeve(np); }
+  catch(e){ console.error(e); toast('Erro ao registrar.','err'); }
 };
 
 // ══════════════════════════════════════════════════════
@@ -12943,9 +13554,10 @@ window.pdApConcluir=async function(modo){
       ev='Análise de projeto concluída'; det=partes.join(' · ');
       msg=d.orgaosNecessario==='sim'?'Análise concluída. ⚠️ Lance a Medida 34 e informe o cliente (necessita liberação de órgão).':'Análise de projeto concluída!';
     }
-    const np=await pdSave(p.id,changes,ev,det);
+    let np=await pdSave(p.id,changes,ev,det);
+    if(d.reprojeto!=='sim' && d.terceiros==='sim') np=await pdTercAplicarAuto(np);
     _apDraft=apMesclar(np.analiseProjeto); _apDirty=false;
-    refreshChecklistSection(np); pdRenderAnaliseRural(); pdRenderAnaliseProjeto(); pdRefreshLeve(np);
+    refreshChecklistSection(np); pdRenderAnaliseRural(); pdRenderAnaliseProjeto(); pdRenderTerceiros(); pdRefreshLeve(np);
     toast(msg, d.orgaosNecessario==='sim'&&d.reprojeto!=='sim'?'warn':'ok');
   }catch(e){ console.error(e); toast('Erro ao salvar a análise de projeto.','err'); }
 };
@@ -12956,22 +13568,27 @@ window.pdApConcluir=async function(modo){
 function pdRenderEnquadramento(){
   const p=_pdAtual(); const body=document.getElementById('pdEnquadramentoBody'); if(!p||!body) return;
   const rural=pedidoEhRural(p), ed=pdEhGerente();
-  const req=[
+  // documentais: recomendados (o Gerente pode enquadrar sem eles — fica registrado e contabilizado)
+  const reqDoc=[
     ['Checklist documental concluído (ou dispensado)', checklistConcluidoOuDispensado(p)],
-    ...(rural?[['Análise documental detalhada concluída',!!p.analiseDocumentalConcluida]]:[]),
-    ...(terceirosNecessarios(p)?[['Conferência de autorização de terceiros concluída',!!p.terceirosConferido]]:[]),
+    ...(rural?[['Análise documental detalhada (#Analise1) concluída',!!p.analiseDocumentalConcluida]]:[]),
     ...(rural?[['Nenhuma análise documental em andamento (#Analise2 em diante)',!analiseDocAberta(p)]]:[]),
+  ];
+  // obrigatórios
+  const req=[
     ['Projeto entregue pelo projetista',!!p.dataRetornoProjetista&&!p.reprojetoPendente],
     ['Análise de projeto concluída pelo Gerente',!!p.validacaoGerenteOk],
   ];
-  const ok=req.every(r=>r[1]);
-  let html=req.map(r=>`<div style="font-size:12px;color:${r[1]?'#22C55E':'var(--muted)'}">${r[1]?'✅':'⬜'} ${r[0]}</div>`).join('');
+  const ok=req.every(r=>r[1]); const faltaDoc=documentalIncompleta(p);
+  let html=reqDoc.map(r=>`<div style="font-size:12px;color:${r[1]?'#22C55E':'#F59E0B'}">${r[1]?'✅':'⚠️'} ${r[0]}${r[1]?'':' <span style="font-size:10px;color:var(--muted)">(não impede o enquadramento)</span>'}</div>`).join('')
+    +req.map(r=>`<div style="font-size:12px;color:${r[1]?'#22C55E':'var(--muted)'}">${r[1]?'✅':'⬜'} ${r[0]}</div>`).join('');
   if(rural) html+=`<div style="font-size:12px;margin-top:4px">Classificação: <b>${p.classificacaoPonto?pdEsc(p.classificacaoPonto)+' (definida pelo Adm_ODI na análise documental)':'— ainda não definida pelo Adm_ODI —'}</b></div>`;
   if(p.dataEnquadramento){
     const i=prazoInfo(p);
     html+=`<div style="margin-top:10px;padding:10px;border-radius:8px;border:1px solid ${i.dentro?'rgba(34,197,94,.4)':'rgba(239,68,68,.4)'}">
       <b>Enquadramento realizado em ${fmtTxt(p.dataEnquadramento)}</b>${p.enquadradoPor?' por '+pdEsc(p.enquadradoPor):''}${p.enquadramentoPonto?' · '+pdEsc(p.enquadramentoPonto):''}<br>
       <span style="color:${pdCorPrazo(i)};font-weight:700">${i.dentro?'✅ Dentro do prazo':'⚠️ Fora do prazo ('+i.atraso+' d)'}</span> <span style="color:var(--muted);font-size:11px">· data limite ${fmtTxt(i.limite)} · contador do prazo encerrado</span>
+      ${enquadradoSemDocumental(p)?`<div style="margin-top:6px;font-size:12px;color:#F59E0B">⚠️ Enquadrado <b>sem a análise documental completa</b> — faltava: ${p.enquadramentoSemDoc.pendencias.map(pdEsc).join('; ')}.${faltaDoc.length?' <b>Ainda falta:</b> '+faltaDoc.map(pdEsc).join('; ')+'.':' <span style="color:#22C55E">✅ Parte documental concluída depois.</span>'}</div>`:''}
       ${ed?`<div style="margin-top:8px"><button type="button" class="btn btn-secondary btn-sm" onclick="pdDesfazerEnquadramento()">Desfazer enquadramento</button></div>`:''}</div>`;
     // nova análise documental depois do enquadramento → o Gerente revisa
     const rv=p.revisaoEnquadramento;
@@ -12991,19 +13608,25 @@ function pdRenderEnquadramento(){
   } else {
     html+=`<div style="margin-top:10px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">
       <div class="fg" style="margin:0"><label>Data do enquadramento</label><input type="date" id="pdDataEnquadramento" value="${pdHojeStr()}" ${(!ed||!ok)?'disabled':''}></div>
-      ${ed?`<button type="button" class="btn btn-primary btn-sm" ${ok?'':'disabled'} onclick="pdRegistrarEnquadramento()">Registrar enquadramento</button>`:'<span style="font-size:11px;color:var(--muted)">Somente o Gerente registra o enquadramento.</span>'}
+      ${rural&&!p.classificacaoPonto&&ed?`<div class="fg" style="margin:0"><label>Classificação (sem a #Analise1)</label><select id="pdEnqPonto" ${ok?'':'disabled'}><option value="">Não definida</option><option>1º Ponto</option><option>2º Ponto</option></select></div>`:''}
+      ${ed?`<button type="button" class="btn btn-primary btn-sm" ${ok?'':'disabled'} onclick="pdRegistrarEnquadramento()">${faltaDoc.length?'Registrar enquadramento sem a análise documental completa':'Registrar enquadramento'}</button>`:'<span style="font-size:11px;color:var(--muted)">Somente o Gerente registra o enquadramento.</span>'}
       ${(!ok&&ed)?'<span style="font-size:11px;color:var(--muted)">Disponível quando todas as etapas acima estiverem concluídas.</span>':''}</div>
       <div style="font-size:10px;color:var(--muted);margin-top:4px">Ao registrar, o contador do prazo para de correr e o pedido passa para "Orçamento encaminhado".</div>`;
   }
+  if(terceirosConferenciaPendente(p)) html+=`<div style="margin-top:8px;font-size:12px;color:#F59E0B">⚠️ Conferência de terceiros (④) ainda pendente: dá para enquadrar, mas o feedback ao cliente será complementado quando ela for concluída.</div>`;
+  html+=pdFeedbackClienteHtml(p);
   body.innerHTML=html;
 }
 window.pdRegistrarEnquadramento=async function(){
   const p=_pdAtual(); if(!p||!pdEhGerente()) return;
   const data=document.getElementById('pdDataEnquadramento').value;
   if(!data){ toast('Informe a data do enquadramento.','err'); return; }
-  if(pedidoEhRural(p)&&!p.classificacaoPonto){ toast('O Adm_ODI ainda não definiu 1º/2º ponto (Desenho da matrícula).','err'); return; }
+  const falta=documentalIncompleta(p);
+  if(falta.length && !confirm('Enquadrar SEM a análise documental completa?\n\nFalta:\n• '+falta.join('\n• ')+'\n\nO trabalho documental continua na fila depois, e este enquadramento fica registrado (e contabilizado) como feito sem a análise documental completa.')) return;
+  const ponto=pedidoEhRural(p)?(p.classificacaoPonto||document.getElementById('pdEnqPonto')?.value||'Não definida'):null;
+  const ch={dataEnquadramento:data,enquadradoPor:me.nome,enquadramentoPonto:ponto,revisaoEnquadramento:null,enquadramentoSemDoc:falta.length?{pendencias:falta,em:data,por:me.nome||''}:null};
   try{
-    const np=await pdSave(p.id,{dataEnquadramento:data,enquadradoPor:me.nome,enquadramentoPonto:pedidoEhRural(p)?p.classificacaoPonto:null,revisaoEnquadramento:null},'Enquadramento realizado','Data '+fmtTxt(data)+(p.classificacaoPonto&&pedidoEhRural(p)?' · '+p.classificacaoPonto:''));
+    const np=await pdSave(p.id,ch,falta.length?'Enquadramento realizado SEM a análise documental completa':'Enquadramento realizado','Data '+fmtTxt(data)+(ponto?' · '+ponto:'')+(falta.length?' · Faltava: '+falta.join('; '):''));
     toast('Enquadramento registrado — prazo encerrado.');
     pdRefreshLeve(np);
   }catch(e){ console.error(e); toast('Erro ao registrar enquadramento.','err'); }
@@ -13011,7 +13634,7 @@ window.pdRegistrarEnquadramento=async function(){
 window.pdDesfazerEnquadramento=async function(){
   const p=_pdAtual(); if(!p||!pdEhGerente()) return;
   if(!confirm('Desfazer o enquadramento? O contador do prazo volta a correr.')) return;
-  try{ const np=await pdSave(p.id,{dataEnquadramento:null,enquadradoPor:null,enquadramentoPonto:null,revisaoEnquadramento:null},'Enquadramento desfeito'); pdRefreshLeve(np); }
+  try{ const np=await pdSave(p.id,{dataEnquadramento:null,enquadradoPor:null,enquadramentoPonto:null,revisaoEnquadramento:null,enquadramentoSemDoc:null},'Enquadramento desfeito'); pdRefreshLeve(np); }
   catch(e){ console.error(e); toast('Erro ao desfazer.','err'); }
 };
 window.pdRevisarEnquadramento=async function(){
@@ -13028,7 +13651,7 @@ let _adDraft=null, _adDirty=false;
 function pdPodeAbrirAnaliseDoc(){ return !!me && ['analista','gerente','estagiario','adm_odi'].includes(me.perfil); }
 function pdAdItemHtml(i){
   const er=i.nivel==='erro';
-  return `<span style="color:${er?'#EF4444':'#F59E0B'}">${er?'✖':'⚠'}</span> ${pdEsc(i.texto)}${er?'':' <span style="font-size:10px;color:var(--muted)">(observação)</span>'}`;
+  return `<span style="color:${er?'#EF4444':'#F59E0B'}">${er?'✖':'⚠'}</span> ${pdEsc(i.texto)}${er?'':' <span style="font-size:10px;color:var(--muted)">(observação)</span>'}${i.origem==='T'?' <span style="font-size:10px;color:#8B5CF6">(terceiros)</span>':''}`;
 }
 function pdRenderReanalise(){
   const p=_pdAtual(); const body=document.getElementById('pdReanaliseBody'); if(!p||!body) return;
@@ -13080,6 +13703,16 @@ function pdRenderReanalise(){
         <button type="button" class="btn btn-primary btn-sm" onclick="pdAdSalvar(true)">Concluir ${analiseDocNome(aberta)}</button></div>`}
     </div>`;
   }
+  // conferência da autorização de terceiros (definida na validação do projeto; sem prazo próprio)
+  if(terceirosNecessarios(p)){
+    const ct=p.conferenciaTerceiros;
+    html+=`<div style="border:1px solid rgba(139,92,246,.45);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12px">
+      <b>🔎 Conferência da autorização de passagem de terceiros</b> <span style="font-size:10px;color:var(--muted)">— exigida pelo Gerente na validação do projeto · sem prazo próprio (continua valendo o prazo do pedido)</span>
+      ${p.terceirosConferido&&ct?`<div style="margin-top:4px;color:#22C55E;font-weight:700">✅ Conferida em ${fmtTxt(ct.concluidaEm)}${ct.por?' por '+pdEsc(ct.por):''}</div>`
+        +((ct.pontos||[]).length?(ct.pontos||[]).map(i=>`<div style="padding:1px 0">${pdAdItemHtml(i)}</div>`).join(''):'<div style="color:#22C55E">Sem pendências nem pontos de atenção.</div>')
+        :`<div style="margin-top:4px;color:#F59E0B">⏳ Aguardando a conferência (Adm_ODI / Estagiário), na seção ④ Conferência complementar.</div>`}
+    </div>`;
+  }
   // situação consolidada (alimenta o feedback ao cliente e o enquadramento)
   const u=ultimaAnaliseDocConcluida(p);
   if(u){
@@ -13089,7 +13722,7 @@ function pdRenderReanalise(){
       ${!l.length?'<div style="font-size:12px;color:#22C55E;font-weight:700">✅ Sem pendências documentais.</div>':''}
       ${er.length?'<div style="font-size:12px;color:#EF4444;font-weight:700">'+er.length+' pendência(s) em aberto:</div>'+er.map(i=>`<div style="font-size:12px;padding:1px 0">${pdAdItemHtml(i)}</div>`).join(''):''}
       ${ob.length?'<div style="font-size:12px;color:#F59E0B;font-weight:700;margin-top:4px">'+ob.length+' observação(ões):</div>'+ob.map(i=>`<div style="font-size:12px;padding:1px 0">${pdAdItemHtml(i)}</div>`).join(''):''}
-      <button type="button" class="btn btn-secondary btn-sm" style="margin-top:6px" onclick="pdAdCopiar()">📋 Copiar texto para o cliente</button>
+      ${pdBotoesCopiar('pdAdCopiar','margin-top:6px')}
     </div>`;
   }
   // abrir a próxima análise
@@ -13150,10 +13783,8 @@ window.pdAdSalvar=async function(concluir){
     toast(concluir?ev+(changes.revisaoEnquadramento?' — o Gerente vai revisar o enquadramento.':'.'):'Rascunho salvo.');
   }catch(e){ console.error(e); toast('Erro ao salvar a análise.','err'); }
 };
-window.pdAdCopiar=async function(){
-  const p=_pdAtual(); if(!p) return; const t=feedbackConsolidadoTexto(p); if(!t) return;
-  try{ await navigator.clipboard.writeText(t); toast('Texto copiado!'); }
-  catch(e){ prompt('Copie o texto abaixo:',t); }
+window.pdAdCopiar=async function(modo){
+  const p=_pdAtual(); if(!p) return; await pdCopiarTexto(feedbackConsolidadoTexto(p), modo);
 };
 function pdRenderTimeline(){
   const p=_pdAtual(); const body=document.getElementById('pdTimelineBody'); if(!p||!body) return;
@@ -13171,6 +13802,7 @@ function pdRefreshLeve(p){
   if(!p) return;
   pdRenderSituacao(p);
   if(p.acaoAnalista==='Enviado para Projeto'){ pdRenderEnquadramento(); pdRenderReanalise(); pdRenderPagamento(); if(!_paDirty){ _paDraft=paMesclar(p.preAnalise); pdRenderPreAnalise(); } }
+  pdRenderDestino(p); pdRenderTerceiros(); pdRenderFeedbackCanc(p);
   pdRenderTimeline();
 }
 function pdRenderSecoes(p){
@@ -13187,12 +13819,13 @@ function pdRenderSecoes(p){
   pdRenderMedida145(p);
   pdRenderDespacho(p);
   show('pdSecCobranca', !!p); pdRenderCobranca(p);
+  pdRenderDestino(p); pdRenderFeedbackCanc(p);
   if(!p) return;
   if(enviado){
     if(pedidoEhRural(p)){ _arDraft=arMesclar(p.analiseRural); _arDirty=false; pdRenderAnaliseRural(); }
     _apDraft=apMesclar(p.analiseProjeto); _apDirty=false; pdRenderAnaliseProjeto();
     _paDraft=paMesclar(p.preAnalise); _paDirty=false; pdRenderPreAnalise();
-    pdRenderEnquadramento(); pdRenderPagamento(); pdRenderReanalise();
+    pdRenderEnquadramento(); pdRenderPagamento(); pdRenderReanalise(); pdRenderTerceiros();
   }
   pdRenderTimeline();
 }
@@ -13248,8 +13881,10 @@ window.openPedidoModal=function(id){
     } else { latLongWrap.style.display='none'; }
     document.getElementById('btnConcluirChecklist').style.display=editavel?'inline-flex':'none';
     document.getElementById('btnSalvarChecklist').style.display=editavel?'inline-flex':'none';
+    document.getElementById('btnSalvarRetorno').style.display=editavel?'inline-flex':'none';
+    document.getElementById('pedidoRetornoWrap').style.display='block';
     refreshChecklistSection(p);
-  } else { checklistSec.style.display='none'; }
+  } else { checklistSec.style.display='none'; document.getElementById('pedidoRetornoWrap').style.display='none'; }
   { const _ob=document.getElementById('pdOportBox'); if(_ob){ _ob.innerHTML=''; _ob.style.display='none'; } document.querySelectorAll('#ovPedido .pdLvSlot').forEach(x=>{ x.innerHTML=''; }); _pdLvAtual=null; }
   onTipoSolicitacaoChange(); onAcaoAnalistaChange(); renderMedida34Status(p);
   pdRenderSecoes(p);
@@ -13257,7 +13892,7 @@ window.openPedidoModal=function(id){
   pdPlanAtualizar(true);
   const podeEditar=podeGerenciarPedidos();
   document.querySelectorAll('#ovPedido input, #ovPedido select').forEach(el=>{
-    if(el.closest('#pedidoChecklistWrap, .pd-own-perm')) return;   // seções com permissão própria
+    if(el.closest('#pedidoChecklistWrap, #pedidoRetornoWrap, .pd-own-perm')) return;   // seções com permissão própria
     el.disabled=!podeEditar;
   });
   document.getElementById('pdEscopoProjeto').disabled=!podeEditar;
@@ -13271,6 +13906,8 @@ window.openPedidoModal=function(id){
   abre('pdSecPagamento', me.perfil==='analista');
   abre('pdSecEnquadramento', me.perfil==='gerente');
   abre('pdSecReanalise', false); abre('pdSecTimeline', false);
+  abre('pdSecDestino', ['gerente','adm_odi'].includes(me.perfil));
+  { const _p=pedidos.find(x=>x.id===id); abre('pdSecTerceiros', !!_p && ((terceirosConferenciaPendente(_p) && ['adm_odi','estagiario'].includes(me.perfil)) || (terceirosVerificacaoGerentePendente(_p) && me.perfil==='gerente'))); }
   document.getElementById('ovPedido').classList.add('open');
 };
 window.closePedidoModal=function(force){
@@ -13728,6 +14365,9 @@ function pdRenderDash(){
   const an=base.map(p=>({p,a:prazoAnalistaInfo(p)}));
   const anDec=an.filter(x=>x.a.tipo==='decidido'&&x.a.usados!=null); const anDentro=anDec.filter(x=>x.a.dentro).length;
   const anPend=an.filter(x=>['ativo','vencido','pausado'].includes(x.a.tipo)); const anVenc=anPend.filter(x=>x.a.tipo==='vencido');
+  // ── Enquadramento sem a análise documental completa
+  const enqTodos=base.filter(p=>p.dataEnquadramento), enqSem=enqTodos.filter(p=>enquadradoSemDocumental(p));
+  const enqSemAinda=enqSem.filter(p=>documentalIncompleta(p).length>0);
   const acoesCnt={}; base.forEach(p=>{ const k=p.acaoAnalista||'(sem ação definida)'; acoesCnt[k]=(acoesCnt[k]||0)+1; });
 
   let html=`<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0">
@@ -13739,9 +14379,18 @@ function pdRenderDash(){
       ${kpi('Enquadrados no prazo',pdPct(enqD,enq.length),enq.length&&enqD<enq.length?'#F59E0B':'#22C55E',enqD+' de '+enq.length+' enquadrados')}
       ${kpi('Prazo regulatório vencido',venc,venc?'#EF4444':'#22C55E','em andamento agora')}
       ${kpi('Vencem em até 7 dias',v7,v7?'#F97316':'#22C55E',ativos+' no prazo · '+paus+' pausados (M34)')}
+      ${kpi('Enquadrados sem análise documental',pdPct(enqSem.length,enqTodos.length),enqSem.length?'#F59E0B':'#22C55E',enqSem.length+' de '+enqTodos.length+' enquadrados · '+enqSemAinda.length+' ainda sem concluir')}
       ${kpi('Analista fora dos '+(pedidosParams.prazoAnalistaDias||15)+' d',anVenc.length,anVenc.length?'#EF4444':'#22C55E',anPend.length+' aguardando definição')}
     </div>`;
 
+  if(enqSem.length){
+    const porG={}; enqSem.forEach(p=>{ const g=gerenteDoMunicipio(p.municipio)||'(sem gerente)'; porG[g]=porG[g]||{n:0,ainda:0,total:0}; porG[g].n++; if(documentalIncompleta(p).length) porG[g].ainda++; });
+    enqTodos.forEach(p=>{ const g=gerenteDoMunicipio(p.municipio)||'(sem gerente)'; if(porG[g]) porG[g].total++; });
+    const motivos={}; enqSem.forEach(p=>(p.enquadramentoSemDoc.pendencias||[]).forEach(m=>{ const k=m.replace(/#Analise\d+ em andamento/,'Análise documental em andamento'); motivos[k]=(motivos[k]||0)+1; }));
+    html+=sec('📑 Enquadramentos feitos sem a análise documental completa',
+      tabela(['Gerente','Enquadrou sem análise doc.','% dos enquadramentos dele','Ainda sem concluir'],Object.entries(porG).sort((a,b)=>b[1].n-a[1].n).map(([g,v])=>[pdEsc(g),v.n,pdPct(v.n,v.total),verm(v.ainda)]))
+      +`<div style="font-size:11px;margin-top:8px"><b>O que faltava no momento do enquadramento:</b> ${Object.entries(motivos).sort((a,b)=>b[1]-a[1]).map(([m,n])=>pdEsc(m)+': '+n).join(' · ')}</div>`);
+  }
   html+=sec('🧑‍💼 Analista — prazo de '+(pedidosParams.prazoAnalistaDias||15)+' dias para definir a ação',
     `<div style="display:flex;gap:8px;flex-wrap:wrap">
       ${kpi('Definidos no prazo',pdPct(anDentro,anDec.length),'#22C55E',anDentro+' de '+anDec.length)}
@@ -13994,6 +14643,655 @@ function pdRenderAbas(todos){
 }
 
 
+// ══════════════════════════════════════════════════════
+//  DESTINO DO PEDIDO (Etapa 8) — Carteira de Obras Futuras (Gerente) · Abrir obra (Gerente ou Adm_ODI)
+//  A obra é aberta pelo FORMULÁRIO NORMAL de obra (pré-preenchido); o vínculo é feito só depois que ela é salva.
+// ══════════════════════════════════════════════════════
+function pdPodeAbrirObra(){ return !!me && ['gerente','adm_odi'].includes(me.perfil); }
+// Aviso dos pedidos vinculados (cliente ⇄ melhoria) no topo do Destino: o que acontece com um aparece no outro.
+function pdVinculosDestinoHtml(p){
+  const box=t=>`<div style="margin-bottom:8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(124,106,247,.5);background:rgba(124,106,247,.08);font-size:12px">${t}</div>`;
+  const lnk=x=>`<a href="#" onclick="pdAbrirOutro('${pdEsc(x.id)}');return false" style="color:#7c6af7;font-weight:700">${pdEsc(x.nota)}</a>`;
+  let h='';
+  if(p.pedidoOrigem){
+    const c=pedidos.find(q=>q.id===p.pedidoOrigem.id);
+    h+=box(`🔗 Melhoria vinculada ao pedido cliente ${lnk(p.pedidoOrigem)} — situação: <b>${pdEsc(situacaoVinculo(c))}</b>.${c&&destinoTipo(c)&&!destinoTipo(p)?' <span style="color:#F59E0B;font-weight:700">O pedido cliente já seguiu — avalie levar esta melhoria também.</span>':''}`);
+  }
+  const ms=p.pedidosMelhoriaVinculados||[];
+  if(ms.length) h+=box(`🔗 Melhoria(s) vinculada(s) a este pedido: ${ms.map(x=>{ const pm=pedidos.find(q=>q.id===x.id); return lnk(x)+' — <b>'+pdEsc(situacaoVinculo(pm))+'</b>'; }).join('; ')}.`);
+  return h;
+}
+window.pdMelhInformarUsc=async function(){
+  const p=_pdAtual(); if(!p||!pdEhGerente()||destinoTipo(p)!=='carteira') return;
+  const v=(document.getElementById('pdMelhUsc')?.value||'').trim(), n=Number(v);
+  if(!v || !Number.isInteger(n) || n<=0){ toast('Informe a quantidade de USC (número inteiro maior que zero).','err'); return; }
+  try{
+    if(p.destino.carteiraId) await updateDoc(doc(db,'carteira_futura',p.destino.carteiraId),{usc:n, projetoEmAndamento:false, obsMelhoria:''});
+    const np=await pdSave(p.id,{destino:{...p.destino, usc:n}},'USC da melhoria informada na Carteira Futura', n+' USC');
+    toast('USC informada.'); pdRenderDestino(np); pdRefreshLeve(np);
+  }catch(e){ console.error(e); toast('Erro ao informar a USC: '+e.message,'err'); }
+};
+function pdRenderDestino(p){
+  const sec=document.getElementById('pdSecDestino'), body=document.getElementById('pdDestinoBody'); if(!sec||!body) return;
+  const vis=!!p && (destinoLiberado(p) || !!destinoTipo(p) || pedidoComPendenciaDestino(p));
+  sec.style.display=vis?'':'none'; if(!vis){ body.innerHTML=''; return; }
+  const d=p.destino||{}, ger=pdEhGerente(), abre=pdPodeAbrirObra();
+  let h=pdVinculosDestinoHtml(p);
+  if(d.tipo==='obra'){
+    h+=`<div style="padding:10px;border-radius:8px;border:1px solid rgba(34,197,94,.45);background:rgba(34,197,94,.07);font-size:12px">
+      🏗️ <b>Obra aberta: nº ${pdEsc(d.obraNumero||'—')}</b> (${pdEsc(TIPOS_OBRA_DESTINO[d.tipoObra]||d.tipoObra||'')}) em ${fmtTxt(d.em)}${d.por?' por '+pdEsc(d.por):''}
+      ${d.uscCarteira?`<div style="font-size:11px;color:var(--muted)">Veio da Carteira de Obras Futuras (${pdEsc(d.uscCarteira)} USC).</div>`:''}
+      <div style="font-size:11px;color:var(--muted);margin-top:4px">A obra segue no controle de obras (prazos e avisos da obra).</div></div>`;
+    body.innerHTML=h; return;
+  }
+  if(d.tipo==='carteira'){
+    h+=`<div style="padding:10px;border-radius:8px;border:1px solid rgba(59,130,246,.45);background:rgba(59,130,246,.07);font-size:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span>📦 <b>Na Carteira de Obras Futuras</b> desde ${fmtTxt(d.em)} · <b>${pdEsc(d.usc)} USC</b>${d.ulv?' · '+pdEsc(d.ulv)+' ULV':''}${d.prazoExec?' · prazo '+pdEsc(d.prazoExec)+' d':''}${d.posicao?' · entrou na posição '+pdEsc(d.posicao)+' da fila':''}${d.por?' · por '+pdEsc(d.por):''}${d.carteiraId?'':'<br><span style="color:#F59E0B">⚠️ Marcado antes da correção: este pedido NÃO está na fila da Carteira Futura. Use "Tirar da carteira" e coloque de novo.</span>'}</span>
+      ${ger?`<button type="button" class="btn btn-secondary btn-sm" style="margin-left:auto" onclick="pdTirarCarteira()">Tirar da carteira</button>`:''}</div>`;
+    if(d.juntoCom && !d.usc){
+      h+=`<div style="margin-top:8px;font-size:12px">📦 Entrou na Carteira junto com o pedido cliente <b>${pdEsc(d.juntoCom)}</b>${melhoriaProjetoEmAndamento(p)?' — <span style="color:#F59E0B;font-weight:700">projeto em andamento</span> (segue o trâmite normal)':''}. USC ainda não informada.</div>`;
+      if(ger && !melhoriaProjetoEmAndamento(p)) h+=`<div style="margin-top:6px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">
+        <div class="fg" style="margin:0"><label>Quantidade de USC *</label><input type="number" id="pdMelhUsc" min="1" step="1" style="width:110px"></div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="pdMelhInformarUsc()">Informar USC na Carteira Futura</button></div>`;
+    }
+  }
+  const pend=pendenciasImpeditivasDestino(p);
+  const obsDest=pedidoTemAnaliseDocumental(p)?pendenciasConsolidadas(p).filter(i=>i.nivel!=='erro'):[];
+  if(obsDest.length) h+=`<div style="margin-top:8px;padding:10px;border-radius:8px;border:1px solid rgba(245,158,11,.45);background:rgba(245,158,11,.07);font-size:12px">
+      ⚠️ <b>Observações</b> (não impedem o destino — levar em consideração) (${obsDest.length}):
+      <ul style="margin:4px 0 0 18px;padding:0">${obsDest.map(i=>'<li>'+pdEsc(i.texto)+'</li>').join('')}</ul></div>`;
+  if(pend.length){
+    h+=`<div style="margin-top:8px;padding:10px;border-radius:8px;border:1px solid rgba(239,68,68,.45);background:rgba(239,68,68,.07);font-size:12px">
+      ⛔ <b>${d.tipo?'Há pendência(s) — a obra não pode ser aberta enquanto não forem resolvidas':'Pedido com pendência — o destino só é liberado depois de resolver'}</b> (${pend.length}):
+      <ul style="margin:4px 0 0 18px;padding:0">${pend.map(t=>'<li>'+pdEsc(t)+'</li>').join('')}</ul>
+      <div style="font-size:11px;color:var(--muted);margin-top:4px">Quando o cliente entregar o que falta, registre numa nova análise documental (seção 📄) ou no checklist. Observações (avisos) não impedem.</div></div>`;
+    if(!d.tipo){ body.innerHTML=h; return; }
+  }
+  if(ger && !d.tipo && !pedidoEhAberturaObra(p)){
+    h+=`<div style="margin-top:10px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">
+      <div class="fg" style="margin:0"><label>Quantidade de USC *</label><input type="number" id="pdDestUsc" min="1" step="1" style="width:110px"></div>
+      <div class="fg" style="margin:0"><label>ULV</label><input type="number" id="pdDestUlv" min="0" step="0.01" value="0" style="width:90px"></div>
+      <div class="fg" style="margin:0"><label>Prazo de execução (dias)</label><input type="number" id="pdDestPrazo" min="1" value="120" style="width:110px"></div>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="pdColocarCarteira()">📦 Colocar na Carteira de Obras Futuras</button></div>`;
+    const ms=(p.pedidosMelhoriaVinculados||[]).map(x=>({x, pm:pedidos.find(q=>q.id===x.id)}));
+    if(ms.length) h+=`<div style="margin-top:6px;font-size:11px">${ms.map(({x,pm})=>{ const bm=bloqueioMelhoriaJuntoCarteira(pm);
+      return `<label style="display:flex;gap:6px;align-items:center;padding:2px 0;cursor:${bm?'default':'pointer'}"><input type="checkbox" class="pdMelhJunto" value="${pdEsc(x.id)}" ${bm?'disabled':'checked'} style="width:auto">
+        Levar junto a melhoria <b>${pdEsc(x.nota)}</b> — ${bm?pdEsc(bm):(pm&&melhoriaProjetoEmAndamento(pm)?'<span style="color:#F59E0B">entra com a observação "Projeto em andamento"</span>':'projeto pronto')}</label>`; }).join('')}
+      <div style="color:var(--muted)">A melhoria entra na aba "🔧 Obras Melhoria" da Carteira Futura, vinculada a este pedido.</div></div>`;
+  }
+  const tipos=tiposObraPermitidos(p);
+  if(abre && !pend.length && destinoLiberado(p)){
+    h+=`<div style="margin-top:10px"><div style="font-size:11px;font-weight:700;margin-bottom:4px">Abrir obra${pedidoEhObraCelesc(p)?' — obra Celesc: sempre RD — R2':(pedidoEhAberturaObra(p)?' — Abertura de Obra (Loteamento/IP): ODI':'')}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${tipos.map(t=>`<button type="button" class="btn btn-primary btn-sm" onclick="pdAbrirObraDoPedido('${t}')">🏗️ Abrir obra ${TIPOS_OBRA_DESTINO[t]}</button>`).join('')}</div>
+      <div style="font-size:10px;color:var(--muted);margin-top:4px">Abre o cadastro de obra nova já preenchido (tipo, cidade, equipamento, data e descrição). Complete e salve: o vínculo com o pedido é feito ao salvar.</div></div>`;
+  } else if(!d.tipo){
+    h+=`<div style="margin-top:8px;font-size:12px;color:var(--muted)">Aguardando o Gerente definir o destino (Carteira de Obras Futuras ou abrir obra).</div>`;
+  }
+  body.innerHTML=h;
+}
+// Pedido vinculado (cliente ou melhoria): busca na memória ou no banco.
+async function pdBuscarPedido(id){
+  let x=pedidos.find(q=>q.id===id); if(x) return x;
+  try{ const s=await getDoc(doc(db,'pedidos',id)); if(s.exists()){ x={id:s.id,...s.data()}; pedidos.push(x); return x; } }catch(e){ console.warn('[pedidos] vinculado:',e); }
+  return null;
+}
+// Coloca um pedido de melhoria vinculado na Carteira Futura junto com o pedido cliente (pode estar com o projeto em andamento).
+async function pdCarteiraAddMelhoria(pm, cliente, clienteCarteiraId, posicao){
+  const andamento=melhoriaProjetoEmAndamento(pm);
+  const usc=pm.destino&&pm.destino.usc?pm.destino.usc:null;
+  const nova={ nota:String(pm.nota||''), municipio:String(pm.municipio||cliente.municipio||'').toUpperCase(), equipRef:String(pm.equipamentoRef||cliente.equipamentoRef||''), equipRefAlt:'',
+    usc:usc||0, ulv:0, prazoExec:120, dataEntrada:pdHojeStr(), posicao, status:'ativa', forcado:false, selecionada:false, criadoEm:serverTimestamp(),
+    pedidoId:pm.id, pedidoNota:pm.nota||'', categoria:'melhoria', vinculoPedidoId:cliente.id, vinculoNota:cliente.nota||'', vinculoCarteiraId:clienteCarteiraId||null,
+    projetoEmAndamento:andamento, obsMelhoria:andamento?'Projeto em andamento':'' };
+  const ref=await addDoc(collection(db,'carteira_futura'),nova);
+  await pdSave(pm.id,{destino:{tipo:'carteira', usc:null, carteiraId:ref.id, posicao, em:pdHojeStr(), por:me.nome||'', juntoCom:cliente.nota||''}},
+    'Colocado na Carteira de Obras Futuras junto com o pedido cliente '+(cliente.nota||''), andamento?'Projeto em andamento — segue o trâmite normal do pedido':'');
+  return ref.id;
+}
+// Coloca o pedido na fila da Carteira Futura (coleção carteira_futura, a mesma do menu "📅 Carteira Futura").
+window.pdColocarCarteira=async function(){
+  const p=_pdAtual(); if(!p||!pdEhGerente()) return;
+  const usc=(document.getElementById('pdDestUsc')?.value||'').trim();
+  const bq=bloqueioCarteira(p,usc); if(bq){ toast(bq,'err'); return; }
+  const ulv=parseFloat(String(document.getElementById('pdDestUlv')?.value||'0').replace(',','.'))||0;
+  const prazoExec=parseInt(document.getElementById('pdDestPrazo')?.value||'120',10)||120;
+  const juntos=[...document.querySelectorAll('#pdDestinoBody .pdMelhJunto:checked')].map(c=>c.value);
+  let carteiraRef=null;
+  try{
+    const snap=await getDocs(collection(db,'carteira_futura'));
+    const itens=snap.docs.map(d=>({id:d.id,...d.data()}));
+    const ja=itens.find(o=>o.status!=='aberta' && pdNorm(o.nota)===pdNorm(p.nota));
+    if(ja && !confirm('A nota '+(p.nota||'')+' já está na fila da Carteira Futura (posição '+(ja.posicao||'?')+'). Vincular este pedido a esse item em vez de criar outro?')) return;
+    let carteiraId, posicao;
+    if(ja){
+      carteiraId=ja.id; posicao=ja.posicao||null;
+      await updateDoc(doc(db,'carteira_futura',ja.id),{pedidoId:p.id, pedidoNota:p.nota||''});
+    } else {
+      posicao=itens.length?Math.max(...itens.map(o=>o.posicao||0))+1:1;
+      const nova={ nota:String(p.nota||''), municipio:String(p.municipio||'').toUpperCase(), equipRef:String(p.equipamentoRef||''), equipRefAlt:'',
+        usc:parseInt(usc,10), ulv, prazoExec, dataEntrada:pdHojeStr(), posicao, status:'ativa', forcado:false, selecionada:false,
+        criadoEm:serverTimestamp(), pedidoId:p.id, pedidoNota:p.nota||'' };
+      if(p.pedidoOrigem){   // é um pedido de melhoria: vai para a aba "Obras Melhoria", vinculado ao pedido cliente
+        const cli=await pdBuscarPedido(p.pedidoOrigem.id);
+        Object.assign(nova,{categoria:'melhoria', vinculoPedidoId:p.pedidoOrigem.id, vinculoNota:p.pedidoOrigem.nota||'',
+          vinculoCarteiraId:(cli&&destinoTipo(cli)==='carteira')?(cli.destino.carteiraId||null):null, projetoEmAndamento:false, obsMelhoria:'',
+          clienteObraNumero:(cli&&destinoTipo(cli)==='obra')?(cli.destino.obraNumero||''):''});
+      }
+      carteiraRef=await addDoc(collection(db,'carteira_futura'),nova); carteiraId=carteiraRef.id;
+    }
+    let np=await pdSave(p.id,{destino:{tipo:'carteira', usc:parseInt(usc,10), ulv, prazoExec, carteiraId, posicao, em:pdHojeStr(), por:me.nome||''}},
+      'Colocado na Carteira de Obras Futuras', usc+' USC · posição '+(posicao||'?')+' na fila');
+    // melhorias vinculadas marcadas para ir junto (mesmo com o projeto em andamento)
+    const foram=[];
+    for(const mid of juntos){
+      try{
+        const pm=await pdBuscarPedido(mid); const bm=bloqueioMelhoriaJuntoCarteira(pm); if(bm){ toast(bm,'warn'); continue; }
+        await pdCarteiraAddMelhoria(pm, np, carteiraId, (posicao||0)+foram.length+1); foram.push(pm.nota||'');
+      }catch(e){ console.error(e); toast('Erro ao colocar a melhoria na Carteira Futura: '+e.message,'err'); }
+    }
+    if(foram.length) np=await pdSave(p.id,{}, 'Melhoria(s) vinculada(s) colocada(s) na Carteira Futura junto', foram.join(', '));
+    toast('Pedido colocado na Carteira Futura (posição '+(posicao||'?')+' na fila)'+(foram.length?' com a(s) melhoria(s) '+foram.join(', '):'')+'.'); pdRenderDestino(np); pdRefreshLeve(np);
+  }catch(e){
+    console.error(e);
+    if(carteiraRef){ try{ await deleteDoc(carteiraRef); }catch(_){ } }   // não deixa item órfão na fila
+    toast('Erro ao colocar na Carteira Futura: '+e.message,'err');
+  }
+};
+window.pdTirarCarteira=async function(){
+  const p=_pdAtual(); if(!p||!pdEhGerente()||destinoTipo(p)!=='carteira') return;
+  if(!confirm('Tirar o pedido da Carteira de Obras Futuras? O item sai da fila da Carteira Futura e o destino volta a ficar em aberto.')) return;
+  try{
+    const cid=p.destino.carteiraId;
+    if(cid){
+      const s=await getDoc(doc(db,'carteira_futura',cid));
+      if(s.exists() && s.data().status!=='aberta') await deleteDoc(doc(db,'carteira_futura',cid));
+    }
+    const np=await pdSave(p.id,{destino:null},'Retirado da Carteira de Obras Futuras');
+    pdRenderDestino(np); pdRefreshLeve(np);
+  }catch(e){ console.error(e); toast('Erro ao tirar da Carteira Futura: '+e.message,'err'); }
+};
+// Quando a obra é aberta a partir de um pedido que estava na Carteira Futura, o item sai da fila (status 'aberta').
+async function pdCarteiraMarcarAberta(carteiraId, obraNumero, tipoObra){
+  if(!carteiraId) return;
+  try{
+    const ch={status:'aberta', obraNumero:obraNumero||'', abertaEm:pdHojeStr(), tipoAbertura:tipoObra||''};
+    await updateDoc(doc(db,'carteira_futura',carteiraId),ch);
+    const it=[...(typeof _cfObras!=='undefined'?_cfObras:[]),...(typeof _cfMelhorias!=='undefined'?_cfMelhorias:[])].find(x=>x.id===carteiraId); if(it) Object.assign(it,ch);
+    try{ cfRenderFila(); cfRenderEstatisticas(); cfAtualizarContador(); cfRenderMelhorias(); }catch(_){ }   // atualiza a tela da carteira, se estiver aberta
+  }
+  catch(e){ console.warn('[carteira]',e); toast('Obra vinculada, mas não foi possível tirar o item da fila da Carteira Futura (só o Gerente altera a carteira). Peça ao Gerente para retirá-lo.','warn'); }
+}
+
+let _pdObraPend=null, _pdObraAbrindo=false;   // pedido que está abrindo uma obra pelo formulário de obra
+// Abre o cadastro NORMAL de obra nova já preenchido. O vínculo (pedido / carteira) é feito só depois que a obra é salva.
+// d = {nota, municipio, equipRef, tipoObra, programa, descricao, usc, ulv, prazoExec}
+function pdPreencherCadastroObra(d, pend){
+  _pdObraPend=pend;
+  _pdObraAbrindo=true; try{ window.openObraModal(); } finally { _pdObraAbrindo=false; }
+  const set=(id,v)=>{ const el=document.getElementById(id); if(el&&v!=null&&v!==''){ el.value=v; el.dispatchEvent(new Event('change',{bubbles:true})); } };
+  set('oTipo',d.tipoObra); try{ toggleEnquadramento(); }catch(e){}
+  if(d.programa) set('oPrograma',d.programa);
+  const cidadeObra=()=>{ const sel=document.getElementById('oCidade'); if(!sel) return ''; const op=[...sel.options].find(o=>(o.value||o.text) && pdNorm(o.value||o.text)===pdNorm(d.municipio)); return op?(op.value||op.text):''; };
+  const prazo=String(d.prazoExec||'').trim();
+  // nº do pedido/nota = nº da obra; reaplica caso algum ajuste do cadastro limpe o campo logo após abrir
+  const preencher=()=>{
+    const v=id=>(document.getElementById(id)?.value||'');
+    if(!v('oNum')) set('oNum',d.nota);
+    if(!v('oCidade')) set('oCidade',cidadeObra());
+    if(!v('oEquipRef')) set('oEquipRef',d.equipRef);
+    if(!v('oAbertura')) set('oAbertura',pdHojeStr());
+    if(!v('oDescricao')) set('oDescricao',String(d.descricao||'').slice(0,80));
+    if(d.usc && !v('oUSC')) set('oUSC',d.usc);
+    if(d.ulv && !v('oULV')) set('oULV',d.ulv);
+    if(prazo && !v('oPrazoOpcao')){
+      const sel=document.getElementById('oPrazoOpcao');
+      if(sel && [...sel.options].some(o=>o.value===prazo)) set('oPrazoOpcao',prazo);
+      else if(sel){ set('oPrazoOpcao','outro'); try{ togglePrazoCustom(); }catch(e){} set('oPrazo',prazo); }
+    }
+  };
+  preencher(); setTimeout(preencher,120); setTimeout(preencher,400);
+  if(d.municipio && !cidadeObra()) toast('Município '+d.municipio+' não encontrado na lista de cidades da obra — selecione manualmente.','warn');
+  pdObraMostrarPedido(null);
+}
+// Obras a abrir em seguida (pedido cliente + melhoria vinculada, quando o Gerente escolhe abrir em conjunto).
+// Cada uma abre o cadastro de obra depois que a anterior é salva; abrir qualquer outro cadastro cancela a sequência.
+let _pdObrasSeguintes=[];
+function pdAbrirObraPara(p, tipoObra){
+  const cart=destinoTipo(p)==='carteira'?p.destino:null;
+  pdPreencherCadastroObra(
+    {nota:p.nota, municipio:p.municipio, equipRef:p.equipamentoRef, tipoObra, programa:(tipoObra==='R2'&&p.tipoSolicitacao==='Melhorias')?'Melhoria':'',
+     descricao:'Pedido '+(p.nota||'')+' — '+(p.tipoSolicitacao||''), usc:cart?cart.usc:'', ulv:cart?cart.ulv:'', prazoExec:cart?cart.prazoExec:''},
+    {pedidoId:p.id, nota:p.nota||'', tipoObra, uscCarteira:cart?(cart.usc||null):null, carteiraId:cart?(cart.carteiraId||null):null});
+  toast('Complete os dados da obra (empreiteira, fiscal…) e salve. O vínculo com o pedido '+(p.nota||'')+' é feito ao salvar.','warn');
+}
+// Pedidos vinculados (cliente ⇄ melhoria) prontos para abrir obra junto.
+function pdVinculadosParaAbrirJunto(p){
+  const ids=[...(p.pedidosMelhoriaVinculados||[]).map(x=>x.id), ...(p.pedidoOrigem?[p.pedidoOrigem.id]:[])];
+  return ids.map(id=>pedidos.find(q=>q.id===id)).filter(q=>q && destinoTipo(q)!=='obra');
+}
+window.pdAbrirObraDoPedido=function(tipoObra){
+  const p=_pdAtual(); if(!p||!pdPodeAbrirObra()) return;
+  const bq=bloqueioAbrirObra(p,tipoObra); if(bq){ toast(bq,'err'); return; }
+  const er=pendenciasConsolidadas(p).filter(i=>i.nivel==='erro');
+  if(er.length && !confirm('Este pedido ainda tem '+er.length+' pendência(s) documental(is). Abrir a obra mesmo assim?')) return;
+  // pedido vinculado: o Gerente decide se abre junto (obras separadas, uma depois da outra)
+  _pdObrasSeguintes=[];
+  const avisos=[];
+  pdVinculadosParaAbrirJunto(p).forEach(v=>{
+    const t=tiposObraPermitidos(v)[0];
+    if(bloqueioAbrirObra(v,t)){ avisos.push(v.nota+' ('+situacaoVinculo(v)+')'); return; }
+    if(confirm('O pedido '+(v.nota||'')+' está vinculado a este ('+(v.pedidoOrigem?'melhoria':'pedido cliente')+') e já pode virar obra.\n\nAbrir também a obra dele em seguida (obra separada, '+TIPOS_OBRA_DESTINO[t]+')?'))
+      _pdObrasSeguintes.push({nota:v.nota||'', abrir:()=>pdAbrirObraPara(v,t)});
+  });
+  if(avisos.length) toast('Vinculado(s) ainda não pronto(s) para obra: '+avisos.join('; ')+'. Seguem o trâmite normal.','warn');
+  closePedidoModal(true);
+  pdAbrirObraPara(p,tipoObra);
+};
+
+// ── Carteira Futura: botão "🚀 Abrir" de cada item da fila (só o Gerente vê esse menu) ──
+// Escolhe o tipo, abre o cadastro de obra preenchido e só tira o item da fila DEPOIS que a obra é salva.
+window.cfModalAbrirObra=async function(id){
+  if(!pdEhGerente()){ toast('Somente o Gerente abre obras pela Carteira Futura.','err'); return; }
+  const o=cfItem(id); if(!o) return;
+  if(o.status==='aberta'){ toast('Este item já foi aberto como obra.','warn'); return; }
+  let tipos=['R1','R2','ODI'], aviso='';
+  if(o.pedidoId){
+    try{
+      const p=await pdBuscarPedido(o.pedidoId);
+      if(p){ tipos=tiposObraPermitidos({...p,destino:null}); if(destinoTipo(p)==='obra') aviso='O pedido '+(p.nota||'')+' já tem obra aberta ('+(p.destino.obraNumero||'')+').';
+        else if(cfEhMelhoria(o) && melhoriaProjetoEmAndamento(p)) aviso='O projeto da melhoria '+(p.nota||'')+' ainda está em andamento — a obra só pode ser aberta depois do enquadramento sem pendências.'; }
+    }catch(e){ console.warn('[carteira] pedido vinculado:',e); }
+  }
+  // itens vinculados (cliente ⇄ melhoria) ainda na carteira: o Gerente decide se abre junto
+  const vinc=await cfVinculadosNaCarteira(o);
+  const vincHtml=vinc.length?`<div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;border:1px solid rgba(124,106,247,.5);background:rgba(124,106,247,.08);font-size:12px">
+      🔗 <b>Atenção: ${cfEhMelhoria(o)?'pedido cliente vinculado':'obra de melhoria vinculada'} na carteira</b>
+      ${vinc.map(v=>`<label style="display:flex;gap:6px;align-items:center;margin-top:4px;cursor:${v.bloq?'default':'pointer'}"><input type="checkbox" class="cfAbrirJunto" value="${pdEsc(v.o.id)}" ${v.bloq?'disabled':''} style="width:auto">
+        Abrir também a obra <b>${pdEsc(v.o.nota)}</b> em seguida (obra separada${v.tipo?', '+TIPOS_OBRA_DESTINO[v.tipo]:''})${v.bloq?' — <span style="color:#F59E0B">'+pdEsc(v.bloq)+'</span>':''}</label>`).join('')}
+      <div style="font-size:10px;color:var(--muted);margin-top:4px">${cfEhMelhoria(o)?'':'Se não abrir agora, a melhoria vai para a tabela "Obras de melhoria vinculadas a obra já em execução".'}</div></div>`:'';
+  document.getElementById('cfModalAbrir')?.remove();
+  document.body.insertAdjacentHTML('beforeend',`
+    <div id="cfModalAbrir" style="position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:999;display:flex;align-items:center;justify-content:center">
+      <div style="background:var(--surface);border-radius:16px;padding:24px;width:min(460px,95vw)">
+        <div style="font-weight:900;font-size:15px;margin-bottom:8px">🚀 Abrir obra da Carteira Futura</div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:12px">Nota <b>${pdEsc(o.nota)}</b> — ${pdEsc(o.municipio||'')} · ${pdEsc(o.usc||0)} USC${o.pedidoNota?' · pedido '+pdEsc(o.pedidoNota):''}</div>
+        ${aviso?`<div style="font-size:12px;color:#F59E0B;margin-bottom:10px">⚠️ ${pdEsc(aviso)}</div>`:''}
+        ${aviso?'':vincHtml}
+        <div class="fg"><label>Tipo de obra</label>
+          <select id="cfTipoAbertura">${tipos.map(t=>`<option value="${t}">${TIPOS_OBRA_DESTINO[t]}</option>`).join('')}</select></div>
+        <div style="font-size:11px;color:var(--muted);margin-top:8px">Abre o cadastro de obra nova já preenchido (nº, cidade, equipamento, USC/ULV, prazo). Complete e salve: o item só sai da fila depois que a obra for salva.</div>
+        <div style="display:flex;gap:8px;margin-top:16px;justify-content:flex-end">
+          <button class="btn btn-secondary btn-sm" onclick="document.getElementById('cfModalAbrir').remove()">Cancelar</button>
+          <button class="btn btn-primary btn-sm" onclick="cfConfirmarAbrirObra('${pdEsc(id)}')" ${aviso?'disabled':''}>Abrir cadastro da obra</button>
+        </div>
+      </div>
+    </div>`);
+};
+function cfItem(id){ return [...(typeof _cfObras!=='undefined'?_cfObras:[]),...(typeof _cfMelhorias!=='undefined'?_cfMelhorias:[])].find(x=>x.id===id)||null; }
+// Itens da carteira vinculados a este (cliente → suas melhorias; melhoria → o item do pedido cliente), ainda não abertos.
+async function cfVinculadosNaCarteira(o){
+  const todos=[...(typeof _cfObras!=='undefined'?_cfObras:[]),...(typeof _cfMelhorias!=='undefined'?_cfMelhorias:[])].filter(x=>x.id!==o.id && x.status!=='aberta');
+  const lista=cfEhMelhoria(o)
+    ? todos.filter(x=>!cfEhMelhoria(x) && ((o.vinculoCarteiraId && x.id===o.vinculoCarteiraId) || (o.vinculoPedidoId && x.pedidoId===o.vinculoPedidoId)))
+    : todos.filter(x=>cfEhMelhoria(x) && ((x.vinculoCarteiraId===o.id) || (o.pedidoId && x.vinculoPedidoId===o.pedidoId)));
+  const out=[];
+  for(const x of lista){
+    let bloq='', tipo='';
+    const p=x.pedidoId?await pdBuscarPedido(x.pedidoId):null;
+    if(p){ tipo=tiposObraPermitidos({...p,destino:null})[0];
+      if(destinoTipo(p)==='obra') bloq='já tem obra aberta';
+      else if(melhoriaProjetoEmAndamento(p)) bloq='projeto em andamento — fica na carteira'; }
+    out.push({o:x, tipo, bloq});
+  }
+  return out;
+}
+window.cfConfirmarAbrirObra=function(id){
+  const o=cfItem(id); if(!o) return;
+  const tipoObra=document.getElementById('cfTipoAbertura')?.value||'R1';
+  const juntos=[...document.querySelectorAll('#cfModalAbrir .cfAbrirJunto:checked')].map(c=>cfItem(c.value)).filter(Boolean);
+  document.getElementById('cfModalAbrir')?.remove();
+  _pdObrasSeguintes=juntos.map(x=>({nota:x.nota||'', abrir:()=>cfAbrirItemDireto(x)}));
+  cfAbrirItemDireto(o, tipoObra);
+};
+// Abre o cadastro de obra para um item da carteira (o tipo vem do pedido vinculado quando não informado).
+function cfAbrirItemDireto(o, tipoObra){
+  if(!tipoObra){ const p=o.pedidoId?pedidos.find(q=>q.id===o.pedidoId):null; tipoObra=p?tiposObraPermitidos({...p,destino:null})[0]:(cfEhMelhoria(o)?'R2':'R1'); }
+  pdPreencherCadastroObra(
+    {nota:o.nota, municipio:o.municipio, equipRef:o.equipRef, tipoObra, programa:(cfEhMelhoria(o)&&tipoObra==='R2')?'Melhoria':'',
+     descricao:cfEhMelhoria(o)?('Melhoria vinculada ao pedido '+(o.vinculoNota||'')+' — Carteira Futura'):(o.pedidoNota?('Pedido '+o.pedidoNota+' — Carteira Futura'):'Carteira Futura — nota '+(o.nota||'')),
+     usc:o.usc, ulv:o.ulv, prazoExec:o.prazoExec},
+    {pedidoId:o.pedidoId||null, nota:o.pedidoNota||o.nota||'', tipoObra, uscCarteira:o.usc||null, carteiraId:o.id, origem:'carteira'});
+  toast('Complete os dados da obra e salve. O item sai da fila da Carteira Futura ao salvar.','warn');
+}
+
+// Faixa no topo do cadastro de obra: "aberta a partir do pedido …"
+function pdObraMostrarPedido(obraId){
+  const ov=document.getElementById('ovObra'); const modal=ov&&ov.querySelector('.modal'); if(!modal) return;
+  let el=document.getElementById('pdObraPedidoInfo');
+  const o=obraId?(typeof obras!=='undefined'?obras:[]).find(x=>x.id===obraId):null;
+  const txt=o&&o.pedidoVinculado?`🔗 Obra aberta a partir do pedido <b>${pdEsc(o.pedidoVinculado.nota||'')}</b>.`
+    :(!obraId&&_pdObraPend?(_pdObraPend.pedidoId?`🔗 Abrindo obra a partir do pedido <b>${pdEsc(_pdObraPend.nota)}</b> (${pdEsc(TIPOS_OBRA_DESTINO[_pdObraPend.tipoObra]||'')})${_pdObraPend.carteiraId?' · Carteira Futura':''}. O vínculo é feito ao salvar.`:`📅 Abrindo obra a partir da Carteira Futura (nota <b>${pdEsc(_pdObraPend.nota)}</b>, ${pdEsc(TIPOS_OBRA_DESTINO[_pdObraPend.tipoObra]||'')}). O item sai da fila ao salvar.`):'');
+  if(!txt){ if(el) el.remove(); return; }
+  if(!el){ el=document.createElement('div'); el.id='pdObraPedidoInfo'; el.style.cssText='background:rgba(124,106,247,.12);border:1px solid #7c6af7;border-radius:8px;padding:8px 10px;margin:0 0 10px;font-size:12px';
+    const tit=modal.querySelector('h2'); if(tit&&tit.nextSibling) modal.insertBefore(el,tit.nextSibling); else modal.prepend(el); }
+  el.innerHTML=txt;
+}
+// O pedido cliente virou obra: as melhorias vinculadas que estão na Carteira Futura passam para
+// a tabela "Melhoria vinculada a obra já em execução".
+async function pdMarcarMelhoriasClienteAberto(pedidoId, carteiraId, numero){
+  try{
+    const alvo=new Map();
+    if(pedidoId){ const s=await getDocs(query(collection(db,'carteira_futura'),where('vinculoPedidoId','==',pedidoId))); s.docs.forEach(d=>alvo.set(d.id,d.data())); }
+    if(carteiraId){ const s=await getDocs(query(collection(db,'carteira_futura'),where('vinculoCarteiraId','==',carteiraId))); s.docs.forEach(d=>alvo.set(d.id,d.data())); }
+    for(const [id,o] of alvo){
+      if(o.status==='aberta') continue;
+      await updateDoc(doc(db,'carteira_futura',id),{clienteObraNumero:String(numero||'')});
+      const it=(typeof _cfMelhorias!=='undefined'?_cfMelhorias:[]).find(x=>x.id===id); if(it) it.clienteObraNumero=String(numero||'');
+    }
+    if(alvo.size){ try{ cfRenderMelhorias(); }catch(_){ } }
+  }catch(e){ console.warn('[carteira] melhorias vinculadas:',e); }
+}
+async function pdObraConcluirVinculo(pend,numero,tipoForm){
+  const s=await getDocs(query(collection(db,'obras'),where('numero','==',numero)));
+  const nova=s.docs.map(d=>({id:d.id,...d.data()})).filter(o=>!o.pedidoVinculado).sort((a,b)=>(b.criadaEm?.seconds||0)-(a.criadaEm?.seconds||0))[0];
+  if(!nova){ toast('Obra salva, mas não foi possível localizá-la para '+(pend.pedidoId?'vincular ao pedido ':'tirar da Carteira Futura a nota ')+pend.nota+'.','warn'); return; }
+  const tipoObra=nova.tipo||tipoForm||pend.tipoObra;
+  if(!pend.pedidoId){   // obra aberta pela Carteira Futura, item sem pedido vinculado
+    await pdCarteiraMarcarAberta(pend.carteiraId, nova.numero||numero, tipoObra);
+    await pdMarcarMelhoriasClienteAberto(null, pend.carteiraId, nova.numero||numero);
+    toast('Obra '+(nova.numero||numero)+' salva e retirada da fila da Carteira Futura.'); return;
+  }
+  await updateDoc(doc(db,'obras',nova.id),{pedidoVinculado:{id:pend.pedidoId, nota:pend.nota}});
+  const dest={tipo:'obra', obraId:nova.id, obraNumero:nova.numero||numero, tipoObra, em:pdHojeStr(), por:me.nome||''};
+  if(pend.uscCarteira) dest.uscCarteira=pend.uscCarteira;
+  // garante o pedido completo na memória (o status é recalculado a partir dele)
+  if(!pedidos.some(x=>x.id===pend.pedidoId)){
+    const sp=await getDoc(doc(db,'pedidos',pend.pedidoId));
+    if(!sp.exists()){ toast('Obra salva, mas o pedido '+pend.nota+' não foi encontrado para vincular.','warn'); return; }
+    pedidos.push({id:sp.id,...sp.data()});
+  }
+  if(pend.carteiraId) await pdCarteiraMarcarAberta(pend.carteiraId, dest.obraNumero, tipoObra);
+  await pdSave(pend.pedidoId,{destino:dest},'Obra aberta: nº '+dest.obraNumero+' ('+(TIPOS_OBRA_DESTINO[tipoObra]||tipoObra)+')');
+  await pdMarcarMelhoriasClienteAberto(pend.pedidoId, pend.carteiraId||null, dest.obraNumero);
+  const p=pedidos.find(x=>x.id===pend.pedidoId);
+  if(p && !tiposObraPermitidos({...p,destino:null}).includes(tipoObra)) toast('Atenção: a obra foi salva como '+tipoObra+', mas este pedido pedia '+tiposObraPermitidos({...p,destino:null}).map(t=>TIPOS_OBRA_DESTINO[t]).join(' ou ')+'.','warn');
+  else toast('Obra '+dest.obraNumero+' vinculada ao pedido '+pend.nota+'.');
+}
+// ganchos não intrusivos no cadastro de obra: preservam o comportamento original
+const _pdObraOpenOrig=window.openObraModal;
+window.openObraModal=function(obraId){
+  if(!_pdObraAbrindo){ _pdObraPend=null; _pdObrasSeguintes=[]; }   // qualquer outra abertura do cadastro cancela o vínculo pendente e a sequência
+  const r=_pdObraOpenOrig.apply(this,arguments);
+  try{ pdObraMostrarPedido(obraId||null); }catch(e){ console.warn(e); }
+  return r;
+};
+const _pdObraSaveOrig=window.saveObra;
+window.saveObra=async function(){
+  const pend=_pdObraPend; const novo=!document.getElementById('obraId')?.value;
+  const numero=(document.getElementById('oNum')?.value||'').trim(); const tipo=document.getElementById('oTipo')?.value||'';
+  const r=await _pdObraSaveOrig.apply(this,arguments);
+  const fechou=!document.getElementById('ovObra')?.classList.contains('open');
+  if(pend && novo && fechou && numero){
+    _pdObraPend=null;
+    try{ await pdObraConcluirVinculo(pend,numero,tipo); }catch(e){ console.error(e); toast('Obra salva, mas houve erro ao vincular ao pedido: '+e.message,'err'); }
+    const prox=_pdObrasSeguintes.shift();
+    if(prox) setTimeout(()=>{ toast('Agora a obra vinculada: '+prox.nota+'.','warn'); try{ prox.abrir(); }catch(e){ console.error(e); } },600);
+  }
+  return r;
+};
+
+// ══════════════════════════════════════════════════════
+//  QUADRO (KANBAN) + TABELA ORDENÁVEL + EXCEL (Etapa 9) — mesmos filtros da lista
+//  Não se arrasta cartão: ele muda de coluna sozinho quando a ação é registrada.
+// ══════════════════════════════════════════════════════
+let _pdModo='tabela', _pdSort=null, _pdListaAtual=[], _pdConcluidosAberto=false;
+window.pdSetModo=function(m){ _pdModo=m==='quadro'?'quadro':'tabela'; pdRenderLista(); };
+window.pdOrdenarPor=function(col){
+  if(_pdSort && _pdSort.col===col) _pdSort=_pdSort.dir==='asc'?{col,dir:'desc'}:null;   // asc → desc → padrão
+  else _pdSort={col,dir:'asc'};
+  pdRenderLista();
+};
+function pdChaveOrdenacao(it,col){
+  const p=it.p;
+  if(col==='nota') return String(p.nota||'');
+  if(col==='municipio') return String(p.municipio||'');
+  if(col==='status') return it.status||'';
+  if(col==='acoes') return it.acoes.length?acaoRespLabel(it.acoes[0]):'~';
+  if(col==='prazo') return it.prazo.limite||'9999-99-99';
+  if(col==='estrelas') return pdEstrelas(p);
+  return '';
+}
+function pdOrdenaTabela(lista,s){
+  const f=s.dir==='desc'?-1:1;
+  return lista.slice().sort((a,b)=>{
+    const x=pdChaveOrdenacao(a,s.col), y=pdChaveOrdenacao(b,s.col);
+    const c=typeof x==='number'?x-y:String(x).localeCompare(String(y),'pt-BR',{numeric:true,sensitivity:'base'});
+    return c*f;
+  });
+}
+function pdAtualizaCabecalho(){
+  document.querySelectorAll('#pdTabela th[data-col]').forEach(th=>{
+    const c=th.dataset.col, at=_pdSort&&_pdSort.col===c;
+    th.querySelector('.pdSeta').textContent=at?(_pdSort.dir==='asc'?' ▲':' ▼'):' ↕';
+  });
+  const bt=document.getElementById('pdModoTab'), bq=document.getElementById('pdModoQua');
+  if(bt) bt.className='btn btn-sm '+(_pdModo==='tabela'?'btn-primary':'btn-secondary');
+  if(bq) bq.className='btn btn-sm '+(_pdModo==='quadro'?'btn-primary':'btn-secondary');
+  const tw=document.getElementById('pdTabelaWrap'), qd=document.getElementById('pdQuadro');
+  if(tw) tw.style.display=_pdModo==='tabela'?'':'none';
+  if(qd) qd.style.display=_pdModo==='quadro'?'':'none';
+}
+function pdCmpQuadro(a,b){
+  const st=pdCmpEstrelas(a.p,b.p); if(st) return st;   // mais cobrados no topo
+  return (a.prazo.limite||'9999').localeCompare(b.prazo.limite||'9999');
+}
+function pdRenderQuadro(lista){
+  const el=document.getElementById('pdQuadro'); if(!el) return;
+  const hoje=pdHojeStr();
+  const cols=PD_COLUNAS_QUADRO.map(([k,t])=>({k,t,itens:[]}));
+  lista.forEach(it=>pdColunasQuadro(it.p).forEach(k=>{
+    if(k==='concluidos'){ const d=pdDataConclusao(it.p); if(!d || diff(d,hoje)>30) return; }
+    const c=cols.find(x=>x.k===k); if(c) c.itens.push(it);
+  }));
+  const card=(it,k)=>{ const p=it.p, cor=pdCorPrazo(it.prazo), a=it.acoes[0];
+    return `<div onclick="pdAbrirNaColuna('${p.id}','${k}')" style="cursor:pointer;background:var(--surface);border:1px solid var(--border);border-left:4px solid ${cor};border-radius:8px;padding:7px 8px;margin-bottom:6px;font-size:11px">
+      <div style="display:flex;justify-content:space-between;gap:4px"><b style="font-size:12px">${pdEsc(p.nota||'—')}</b>${pdEstrelasHtml(p)}</div>
+      <div style="color:var(--muted)">${pdEsc(p.tipoSolicitacao||'')} · ${pdEsc(p.municipio||'')}</div>
+      ${k==='concluidos'?`<div>${pdEsc(it.status)}</div>`:(a?`<div style="margin-top:3px">👤 ${pdEsc(acaoRespLabel(a))}</div>`:'')}
+      ${['encerrado','sem'].includes(it.prazo.tipo)?'':`<div style="margin-top:3px">${pdPrazoTexto(it.prazo)}</div>`}</div>`; };
+  el.innerHTML=`<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;align-items:flex-start">${cols.map(c=>{
+    const itens=c.itens.sort(pdCmpQuadro);
+    if(c.k==='concluidos' && !_pdConcluidosAberto)
+      return `<div onclick="pdToggleConcluidos()" title="Mostrar concluídos (últimos 30 dias)" style="cursor:pointer;min-width:44px;max-width:44px;background:var(--surface2);border-radius:10px;padding:8px 4px;text-align:center;font-size:11px;font-weight:700;writing-mode:vertical-rl;transform:rotate(180deg)">✅ Concluídos (${itens.length})</div>`;
+    return `<div style="min-width:220px;max-width:240px;flex:0 0 230px;background:var(--surface2);border-radius:10px;padding:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:800;margin-bottom:6px"><span>${pdEsc(c.t)}</span>
+        <span style="background:var(--surface);border-radius:10px;padding:0 8px">${itens.length}</span>${c.k==='concluidos'?'<span onclick="pdToggleConcluidos()" style="cursor:pointer" title="Recolher">✕</span>':''}</div>
+      ${c.k==='concluidos'?'<div style="font-size:10px;color:var(--muted);margin-bottom:6px">Últimos 30 dias</div>':''}
+      ${itens.map(it=>card(it,c.k)).join('')||'<div style="font-size:11px;color:var(--muted);text-align:center;padding:10px 0">—</div>'}</div>`;
+  }).join('')}</div>
+  <div style="font-size:10px;color:var(--muted)">Um pedido pode aparecer em mais de uma coluna. Clique no cartão para abrir o pedido na etapa da coluna. ⭐ = cobranças do cliente (os mais cobrados ficam no topo).</div>`;
+}
+window.pdToggleConcluidos=function(){ _pdConcluidosAberto=!_pdConcluidosAberto; pdRenderLista(); };
+// Abre o pedido já na seção da etapa da coluna clicada.
+window.pdAbrirNaColuna=function(id,k){
+  window.openPedidoModal(id);
+  const p=pedidos.find(x=>x.id===id); if(!p) return;
+  let alvo=null;
+  if(k==='triagem') alvo=document.getElementById('pdAcaoAnalista')?.closest('.modal-section');
+  else if(k==='checklist') alvo=document.getElementById('pedidoChecklistWrap');
+  else if(k==='pendencia') alvo=document.getElementById('pdSecDestino');
+  else if(k==='documentos') alvo=document.getElementById(analiseDocAberta(p)?'pdSecReanalise':(pedidoEhRural(p)&&!p.analiseDocumentalConcluida?'pdSecAnaliseRural':(terceirosConferenciaPendente(p)?'pdSecTerceiros':'pedidoChecklistWrap')));
+  else if(k==='projetista') alvo=document.getElementById('pedidoRetornoWrap');
+  else if(k==='analiseProjeto'||k==='orgaosCampo') alvo=document.getElementById('pdSecAnaliseProjeto');
+  else if(k==='enquadramento') alvo=document.getElementById('pdSecEnquadramento');
+  else if(k==='destino') alvo=document.getElementById('pdSecDestino');
+  else if(k==='concluidos') alvo=document.getElementById('pdSecTimeline');
+  if(!alvo) return;
+  if(alvo.tagName==='DETAILS') alvo.open=true;
+  setTimeout(()=>{ try{ alvo.scrollIntoView({behavior:'smooth',block:'start'}); }catch(e){} },80);
+};
+// Exporta para Excel exatamente o que está na lista (mesmos filtros e ordem).
+window.pdExportarLista=function(){
+  const l=_pdListaAtual||[]; if(!l.length){ toast('Nenhum pedido no filtro atual.','warn'); return; }
+  const cab=['Nota','Tipo de Solicitação','R1/R2','Município','Gerente','Etapa atual','Quem precisa agir','Ação do Analista','Projetista',
+    'Abertura','Data limite','Situação do prazo','Medida 34','⭐ Cobranças','Destino','Obra','Enquadrado sem análise documental'];
+  const sit=i=>i.tipo==='vencido'?'Vencido há '+Math.abs(i.dias)+' d':i.tipo==='ativo'?'Faltam '+i.dias+' d':i.tipo==='pausado'?'Pausado (Medida 34)':i.tipo==='enquadrado'?(i.dentro?'Enquadrado no prazo':'Enquadrado fora do prazo ('+i.atraso+' d)'):i.tipo==='encerrado'?'Encerrado':'—';
+  const linhas=l.map(it=>{ const p=it.p, d=p.destino||{};
+    return [p.nota||'',p.tipoSolicitacao||'',p.tipoPedido||'',p.municipio||'',gerenteDoMunicipio(p.municipio)||'',it.status,
+      it.acoes.map(a=>acaoRespLabel(a)+': '+a.texto).join(' | '),p.acaoAnalista||'',p.projetista||'',
+      fmtTxt(p.dataAberturaPedido),it.prazo.limite?fmtTxt(it.prazo.limite):'',sit(it.prazo),medida34Ativa(p)?'Ativa':'',pdEstrelas(p)||'',
+      d.tipo==='carteira'?'Carteira de Obras Futuras ('+(d.usc||'')+' USC)':d.tipo==='obra'?'Obra '+(TIPOS_OBRA_DESTINO[d.tipoObra]||d.tipoObra||''):'',
+      d.tipo==='obra'?(d.obraNumero||''):'',
+      enquadradoSemDocumental(p)?('Sim — faltava: '+p.enquadramentoSemDoc.pendencias.join('; ')+(documentalIncompleta(p).length?'':' (concluída depois)')):''];
+  });
+  const wb=XLSX.utils.book_new(); const ws=XLSX.utils.aoa_to_sheet([cab,...linhas]);
+  ws['!cols']=cab.map((c,i)=>({wch:i===6?60:Math.max(12,Math.min(30,c.length+4))}));
+  XLSX.utils.book_append_sheet(wb,ws,'Pedidos');
+  XLSX.writeFile(wb,'pedidos_'+pdHojeStr()+'.xlsx');
+};
+
+// ══════════════════════════════════════════════════════
+//  IMPORTAÇÃO DE PEDIDOS POR PLANILHA (Etapa 7) — Analista e Gerente
+//  Modelo .xlsx → prévia com erros/avisos por linha → grava só as linhas sem erro.
+// ══════════════════════════════════════════════════════
+let _pdImp=null;   // {arquivo, linhas:[{linha, erros, avisos, dados, status}]}
+function pdImpGarantirModal(){
+  if(document.getElementById('ovPdImport')) return;
+  const ov=document.createElement('div'); ov.className='overlay'; ov.id='ovPdImport';
+  ov.innerHTML=`<div class="modal" style="width:980px;max-width:96vw">
+    <h2>📥 Importar pedidos de planilha</h2>
+    <div class="modal-note" style="font-size:12px;line-height:1.5">
+      Use para trazer os pedidos que já estão em andamento. Cada pedido entra na etapa em que está (ação do analista, projetista, datas e Medida 34).<br>
+      1. Baixe o modelo e preencha a aba <b>Pedidos</b> (a aba <b>Valores válidos</b> lista tipos, municípios, ações e projetistas).<br>
+      2. Escolha o arquivo: o sistema mostra a prévia. <b>Nada é gravado</b> até você clicar em Importar. Linhas com erro (❌) ficam de fora.
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0">
+      <button type="button" class="btn btn-secondary btn-sm" onclick="pdImpModelo()">⬇️ Baixar modelo (.xlsx)</button>
+      <input type="file" id="pdImpArquivo" accept=".xlsx,.xls,.csv" onchange="pdImpLer(this.files[0])" style="font-size:12px">
+    </div>
+    <div id="pdImpResumo" style="font-size:12px;margin:6px 0"></div>
+    <div id="pdImpPrevia" style="max-height:52vh;overflow:auto"></div>
+    <div class="modal-footer" style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
+      <button type="button" class="btn btn-secondary" onclick="pdImpFechar()">Fechar</button>
+      <button type="button" class="btn btn-primary" id="btnPdImpConfirmar" onclick="pdImpConfirmar()" disabled>Importar</button>
+    </div></div>`;
+  document.body.appendChild(ov);
+}
+window.pdImpAbrir=function(){
+  if(!podeGerenciarPedidos()){ toast('Somente Analista e Gerente importam pedidos.','err'); return; }
+  pdImpGarantirModal(); _pdImp=null;
+  document.getElementById('pdImpArquivo').value='';
+  document.getElementById('pdImpResumo').innerHTML=''; document.getElementById('pdImpPrevia').innerHTML='';
+  document.getElementById('btnPdImpConfirmar').disabled=true;
+  document.getElementById('ovPdImport').classList.add('open');
+};
+window.pdImpFechar=function(){ const o=document.getElementById('ovPdImport'); if(o) o.classList.remove('open'); _pdImp=null; };
+
+window.pdImpModelo=function(){
+  const cab=PD_IMP_COLUNAS.map(c=>c[1]);
+  const wb=XLSX.utils.book_new();
+  const ws=XLSX.utils.aoa_to_sheet([cab]); ws['!cols']=cab.map(c=>({wch:Math.max(14,Math.min(34,c.length+2))}));
+  XLSX.utils.book_append_sheet(wb,ws,'Pedidos');
+  const ex=XLSX.utils.aoa_to_sheet([cab,
+    ['EXEMPLO-1','Ligação nova Rural','05/11/2026','LAGES','Não','Sim','Enviado para Projeto','10/11/2026','Tonimar','10/11/2026','123456','Extensão de rede MT até o ponto do cliente','','','','Exemplo — não importe esta aba'],
+    ['EXEMPLO-2','Ligação Nova Urbana','20/11/2026','SAO JOAQUIM','Não','','','','','','','','','','','Ainda sem ação do analista'],
+    ['EXEMPLO-3','Ext. para Ilum. Pública','01/10/2026','URUBICI','Sim','Não se aplica','Cancelado','15/10/2026','','','','','','Desistência do cliente','',''],
+  ]); ex['!cols']=ws['!cols'];
+  XLSX.utils.book_append_sheet(wb,ex,'Exemplo');
+  const max=Math.max(Object.keys(TIPOS_SOLICITACAO).length,MUNICIPIOS_ARLAG.length,ACOES_ANALISTA.length,PROJETISTAS_PEDIDO.length);
+  const val=[['Tipo de Solicitação','Município','Ação do Analista','Projetista','Sim/Não']];
+  for(let i=0;i<max;i++) val.push([Object.keys(TIPOS_SOLICITACAO)[i]||'',MUNICIPIOS_ARLAG[i]||'',ACOES_ANALISTA[i]||'',PROJETISTAS_PEDIDO[i]||'',['Sim','Não','Não se aplica'][i]||'']);
+  const wv=XLSX.utils.aoa_to_sheet(val); wv['!cols']=[{wch:30},{wch:24},{wch:40},{wch:18},{wch:14}];
+  XLSX.utils.book_append_sheet(wb,wv,'Valores válidos');
+  XLSX.writeFile(wb,'modelo_importacao_pedidos.xlsx');
+};
+
+window.pdImpLer=async function(file){
+  if(!file) return;
+  const res=document.getElementById('pdImpResumo'), prev=document.getElementById('pdImpPrevia');
+  document.getElementById('btnPdImpConfirmar').disabled=true; prev.innerHTML=''; res.textContent='Lendo a planilha…';
+  try{
+    await loadPedidosConfig();
+    const wb=XLSX.read(await file.arrayBuffer(),{type:'array'});
+    const nome=wb.SheetNames.find(n=>pdNorm(n)==='PEDIDOS')||wb.SheetNames[0];
+    const rows=XLSX.utils.sheet_to_json(wb.Sheets[nome],{header:1,raw:true,defval:''});
+    const iCab=rows.findIndex(r=>Object.values(pdImpMapaCab(r)).includes('nota'));
+    if(iCab<0){ res.innerHTML='<span style="color:#EF4444">❌ Não encontrei a coluna "Nota" na aba '+pdEsc(nome)+'. Use o modelo.</span>'; return; }
+    const mapa=pdImpMapaCab(rows[iCab]);
+    const faltam=['nota','tipo','abertura','municipio'].filter(k=>!Object.values(mapa).includes(k));
+    if(faltam.length){ res.innerHTML='<span style="color:#EF4444">❌ Faltam colunas obrigatórias: '+faltam.map(k=>pdEsc(PD_IMP_COLUNAS.find(c=>c[0]===k)[1])).join(', ')+'.</span>'; return; }
+    const ctx={notasSistema:new Set(pedidos.map(p=>pdNorm(p.nota))), notasArquivo:new Set(), hoje:pdHojeStr()};
+    const linhas=[];
+    for(let i=iCab+1;i<rows.length;i++){
+      const r={}; Object.entries(mapa).forEach(([ix,k])=>{ r[k]=rows[i][ix]; });
+      if(pdImpLinhaVazia(r)) continue;
+      const v=pdImpValidarLinha(r,ctx);
+      if(v.dados.nota) ctx.notasArquivo.add(pdNorm(v.dados.nota));
+      let status='';
+      if(!v.erros.length){
+        const chk=v.dados.acaoAnalista==='Enviado para Projeto'?buildChecklistFromTemplate(v.dados.tipoSolicitacao,v.dados.flagOrgaoPublico):[];
+        v.dados.checklistDocumental=chk;
+        status=computeStatusPedido(v.dados);
+      }
+      linhas.push({linha:i+1, ...v, status});
+    }
+    _pdImp={arquivo:file.name, aba:nome, linhas};
+    pdImpRenderPrevia();
+  }catch(e){ console.error(e); res.innerHTML='<span style="color:#EF4444">❌ Não foi possível ler o arquivo: '+pdEsc(e.message)+'</span>'; }
+};
+function pdImpRenderPrevia(){
+  const res=document.getElementById('pdImpResumo'), prev=document.getElementById('pdImpPrevia'), btn=document.getElementById('btnPdImpConfirmar');
+  const l=_pdImp?_pdImp.linhas:[]; const ok=l.filter(x=>!x.erros.length), er=l.length-ok.length, av=ok.filter(x=>x.avisos.length).length;
+  res.innerHTML=`Arquivo <b>${pdEsc(_pdImp.arquivo)}</b> (aba ${pdEsc(_pdImp.aba)}): ${l.length} linha(s) · <b style="color:#22C55E">${ok.length} prontas para importar</b>${av?' ('+av+' com aviso)':''} · <b style="color:${er?'#EF4444':'var(--muted)'}">${er} com erro (ficam de fora)</b>`;
+  prev.innerHTML=l.length?`<table style="width:100%;border-collapse:collapse;font-size:11px">
+    <thead><tr style="background:var(--surface2);position:sticky;top:0"><th style="padding:6px;text-align:left">Linha</th><th style="padding:6px;text-align:left">Nota</th><th style="padding:6px;text-align:left">Tipo / Município</th><th style="padding:6px;text-align:left">Entra no sistema como</th><th style="padding:6px;text-align:left">Problemas</th></tr></thead>
+    <tbody>${l.map(x=>`<tr style="border-bottom:1px solid var(--border);${x.erros.length?'background:rgba(239,68,68,.06)':''}">
+      <td style="padding:6px">${x.linha}</td>
+      <td style="padding:6px;font-weight:700">${x.erros.length?'❌':'✅'} ${pdEsc(x.dados.nota||'—')}</td>
+      <td style="padding:6px">${pdEsc(x.dados.tipoSolicitacao||'—')}<div style="color:var(--muted)">${pdEsc(x.dados.municipio||'—')}</div></td>
+      <td style="padding:6px">${x.erros.length?'<span style="color:var(--muted)">não será importado</span>':pdEsc(x.status)+(x.dados.medida34Analista.length?' · ⏸️ Medida 34':'')}</td>
+      <td style="padding:6px">${x.erros.map(t=>`<div style="color:#EF4444">❌ ${pdEsc(t)}</div>`).join('')}${x.avisos.map(t=>`<div style="color:#F59E0B">⚠️ ${pdEsc(t)}</div>`).join('')}</td>
+    </tr>`).join('')}</tbody></table>`:'<div style="color:var(--muted);font-size:12px">Nenhuma linha preenchida na planilha.</div>';
+  btn.disabled=!ok.length; btn.textContent=ok.length?'Importar '+ok.length+' pedido(s)':'Importar';
+}
+window.pdImpConfirmar=async function(){
+  if(!_pdImp||!podeGerenciarPedidos()) return;
+  const ok=_pdImp.linhas.filter(x=>!x.erros.length); if(!ok.length) return;
+  if(!confirm('Importar '+ok.length+' pedido(s) da planilha '+_pdImp.arquivo+'? As linhas com erro ficam de fora.')) return;
+  const btn=document.getElementById('btnPdImpConfirmar'); btn.disabled=true; btn.textContent='Importando…';
+  // confere de novo se alguma nota entrou no sistema enquanto a prévia estava aberta
+  const existentes=new Set(pedidos.map(p=>pdNorm(p.nota)));
+  const lote=ok.filter(x=>!existentes.has(pdNorm(x.dados.nota)));
+  const hoje=pdHojeStr(), ts=new Date().toISOString();
+  let gravados=0;
+  try{
+    for(let i=0;i<lote.length;i+=400){
+      const b=writeBatch(db);
+      lote.slice(i,i+400).forEach(x=>{
+        const d={...x.dados}; const obs=d.obs; delete d.obs;
+        d.medida34Analista=(d.medida34Analista||[]).map(m=>({...m,registradoPor:me.nome||''}));
+        if(d.cancelamentoDespacho) d.cancelamentoDespacho.despachadoPor='(importado)';
+        const novo={...d, status:'', criadaEm:serverTimestamp(), criadaPor:me.nome||'',
+          medida34Gerente:[], checklistConcluido:false, analisesDoc:[], reprojetos:[], cobrancas:[],
+          equipLat:null, equipLon:null,
+          importado:{em:hoje, por:me.nome||'', arquivo:_pdImp.arquivo, linha:x.linha},
+          timeline:[{ts, usuario:me.nome||'', perfil:me.perfil||'', evento:'Pedido importado da planilha',
+            detalhe:_pdImp.arquivo+' · linha '+x.linha+' · abertura em '+fmtTxt(d.dataAberturaPedido)+(d.acaoAnalista?' · Ação: '+d.acaoAnalista:'')+(obs?' · Obs.: '+obs:'')}]};
+        novo.status=computeStatusPedido(novo);
+        b.set(doc(collection(db,'pedidos')), novo);
+      });
+      await b.commit(); gravados+=Math.min(400,lote.length-i);
+    }
+    const pulados=ok.length-lote.length;
+    toast(gravados+' pedido(s) importado(s).'+(pulados?' '+pulados+' já existiam e foram ignorados.':''));
+    pdImpFechar();
+  }catch(e){
+    console.error(e);
+    toast('Erro ao importar'+(gravados?' — '+gravados+' pedido(s) já tinham sido gravados':'')+': '+e.message,'err');
+    btn.disabled=false; btn.textContent='Importar';
+  }
+};
+
 // ══════════════════════════════════════════════════════════════════════
 //  MAPA DA REDE — obras posicionadas pelo Equipamento de Referência
 //  Etapa 1 (v2612). Módulo aditivo: não altera nenhum fluxo existente.
@@ -14186,8 +15484,9 @@ function _mapaHTML(){
     <div class="mp-f"><label for="mpCor">Colorir por</label><select id="mpCor">
       <option value="status">Status</option><option value="classe">Programa / enquadramento</option>${me.perfil==='empreiteira'?'':'<option value="empreiteira">Empreiteira</option>'}<option value="fiscal">Fiscal</option></select></div>
     <div class="mp-f" style="min-width:190px"><label for="mpBusca">Buscar obra ou equipamento</label><input type="text" id="mpBusca" placeholder="nº da obra ou do equipamento"></div>
+    <div class="mp-f" style="justify-content:flex-end"><label for="mpSemFisc" style="display:flex;gap:6px;align-items:center;cursor:pointer;text-transform:none;font-size:11px;font-weight:700;color:#EAB308"><input type="checkbox" id="mpSemFisc" style="width:auto"> 🔍 Só concluídas sem fiscalização</label></div>
   </div>
-  <div style="font-size:11px;color:var(--muted);margin:-4px 0 10px">Mostra as obras em campo: Em Execução, Atrasada, Paralisada, Paral. Expirada, Problema Executivo e Aguardando Fiscalização${me.perfil==='empreiteira'?' — somente obras da sua empresa':''}.</div>
+  <div style="font-size:11px;color:var(--muted);margin:-4px 0 10px" id="mpDescr">Mostra as obras em campo: Em Execução, Atrasada, Paralisada, Paral. Expirada, Problema Executivo e Aguardando Fiscalização${me.perfil==='empreiteira'?' — somente obras da sua empresa':''}.</div>
   <div class="mp-kpis">
     <div class="mp-kpi"><div class="k">Obras em campo no mapa</div><div class="v" id="mpK1">—</div></div>
     <div class="mp-kpi"><div class="k">Sem localização</div><div class="v" id="mpK2">—</div></div>
@@ -14219,7 +15518,7 @@ window.renderMapa = async function(){
     _mapa.base=_mapa.bases.r.addTo(_mapa.map);
     _mapa.net=L.layerGroup().addTo(_mapa.map); _mapa.pts=L.layerGroup().addTo(_mapa.map);
     const bind=(id,key,ev='change')=>document.getElementById(id).addEventListener(ev,e=>{ _mapa.f[key]=e.target.type==='checkbox'?e.target.checked:e.target.value; if(key==='al'){_mapa.selR=null;_mapaDesenharRede(true);} _mapaRender(); });
-    bind('mpAl','al'); bind('mpTipo','tipo'); bind('mpClasse','classe'); bind('mpStatus','status'); bind('mpEmp','emp'); bind('mpFiscal','fiscal'); bind('mpCor','cor'); bind('mpBusca','busca','input');
+    bind('mpAl','al'); bind('mpTipo','tipo'); bind('mpClasse','classe'); bind('mpStatus','status'); bind('mpEmp','emp'); bind('mpFiscal','fiscal'); bind('mpCor','cor'); bind('mpBusca','busca','input'); bind('mpSemFisc','semFisc');
   }
   setTimeout(()=>_mapa.map.invalidateSize(),50);
   document.getElementById('mpK4').textContent='…';
@@ -14278,7 +15577,13 @@ function _mapaOpts(id,vals,todos){
 }
 function _mapaRender(){
   if(!_mapa.pts) return;
-  const ativos=_mObras().map(o=>({o, st:statusOf(o)})).filter(x=>MAPA_STATUS.includes(x.st))
+  // "Só concluídas sem fiscalização": todas as obras com conclusão e sem data de fiscalização,
+  // qualquer que seja o status (cadastro urgente, medidas lançadas etc.)
+  const semFisc=!!_mapa.f.semFisc;
+  const dsc=document.getElementById('mpDescr');
+  if(dsc) dsc.textContent=semFisc?'Mostrando todas as obras CONCLUÍDAS e SEM data de fiscalização informada, qualquer que seja o status atual.'
+    :'Mostra as obras em campo: Em Execução, Atrasada, Paralisada, Paral. Expirada, Problema Executivo e Aguardando Fiscalização'+(me.perfil==='empreiteira'?' — somente obras da sua empresa':'')+'.';
+  const ativos=_mObras().map(o=>({o, st:statusOf(o)})).filter(x=>semFisc?obraConcluidaSemFiscalizacao(x.o):MAPA_STATUS.includes(x.st))
     .map(x=>({...x, classe:_mClasse(x.o), loc:_mapaLocalizar(x.o.equipamentoRef)}));
   _mapaOpts('mpAl',[...new Set([...Object.keys(_mapa.redes),...ativos.map(x=>x.loc.al)])],'Todos');
   _mapaOpts('mpTipo',ativos.map(x=>x.o.tipo),'Todos'); _mapaOpts('mpClasse',ativos.map(x=>x.classe),'Todos');
@@ -14303,7 +15608,7 @@ function _mapaRender(){
   document.getElementById('mpK2').textContent=semLoc.length;
   document.getElementById('mpK3').textContent=`${cnt('R1')} · ${cnt('R2')} · ${cnt('ODI')}`;
   document.getElementById('mpK4').textContent=Object.keys(_mapa.redes).length;
-  document.getElementById('mpK5').textContent=noMapa.filter(x=>x.st==='Aguard. Fiscalização'||x.st==='Ag. Fiscalização/Kaffa').length;
+  document.getElementById('mpK5').textContent=noMapa.filter(x=>obraConcluidaSemFiscalizacao(x.o)).length;
   document.getElementById('mpCnt').textContent=noMapa.length;
   const ttl={status:'Status',classe:'Programa / enquadramento',empreiteira:'Empreiteira',fiscal:'Fiscal'}[f.cor];
   document.getElementById('mpLeg').innerHTML=`<div style="font-weight:700;color:var(--muted);text-transform:uppercase;font-size:9px;letter-spacing:1px">${ttl}</div>`+
