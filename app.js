@@ -222,8 +222,15 @@ function obraConcluidaSemFiscalizacao(o){
   return !!o && !o.cancelado && !o.armazenado && !!o.conclusao && !o.fiscalizacao;
 }
 // Segundo status: pendência com regularização aguardando conf. fiscal, ou pendência ativa
+// Obra marcada como "Processo de Cancelamento" e ainda não cancelada.
+function obraEmProcessoCancelamento(o){ return !!o && !!o.processoCancelamento && !o.cancelado; }
 function statusSecundario(o){
   let extra = '';
+  // Processo de cancelamento: sinalização SEMPRE visível, qualquer que seja o status (a obra pode
+  // precisar andar medidas para que o cancelamento seja possível). Não altera o status principal.
+  if(obraEmProcessoCancelamento(o)){
+    extra += '<span class="st" style="color:#A855F7;background:rgba(168,85,247,.2);border-color:#A855F766;margin-left:4px;font-weight:800"><span style="background:#A855F7"></span>⏸ Em processo de cancelamento</span>';
+  }
   // "Aguard. Fiscalização" fica visível até o fiscal informar a data, mesmo quando o status principal
   // muda (ex.: "Encaminhar Cadastro Urgente" depois de 15 dias, ou medidas lançadas). Não altera o status principal.
   if(obraConcluidaSemFiscalizacao(o)){
@@ -1079,7 +1086,7 @@ function renderDashEmpreiteira(minhas){
     html += '<div class="tbl-wrap"><table><thead><tr><th>Nº</th><th>Tipo</th><th>Cidade</th><th>Fiscal</th><th>Vencimento</th><th>Dias Atraso</th><th>USC</th><th>Status</th></tr></thead><tbody>';
     html += empAtrasadas.sort((a,b)=>a.dataLimite>b.dataLimite?1:-1).map(o=>{
       const da=diff(o.dataLimite,hojeStr());
-      return `<tr style="background:rgba(239,68,68,.07)">
+      return `<tr style="${obraEmProcessoCancelamento(o)?'background:rgba(168,85,247,.16);border-left:4px solid #A855F7':'background:rgba(239,68,68,.07)'}">
         <td><strong style="color:var(--accent)">${o.numero||'—'}</strong></td>
         <td><span class="chip">${o.tipo||'—'}</span></td>
         <td>${o.cidade||'—'}</td>
@@ -2273,16 +2280,15 @@ function renderObras(){
       :fmt(o.kaffa);
     // Row background color based on status
     const isChkMode = !!window._bulkMode; // qualquer modo de lote ativo
-    const rowBg = o.processoCancelamento && !o.cancelado
-      ? 'background:rgba(168,85,247,.08);border-left:2px solid #A855F7;'
+    // Processo de cancelamento tem prioridade sobre as outras cores (pendência, atraso)
+    const rowBg = obraEmProcessoCancelamento(o)
+      ? 'background:rgba(168,85,247,.16);border-left:4px solid #A855F7;'
       : (o.pendencia&&!o.pendenciaResolvida)
         ? 'background:rgba(249,115,22,.07);'
         : (statusOf(o)==='Atrasada'||statusOf(o)==='Encaminhar Cadastro Urgente')
           ? 'background:rgba(239,68,68,.07);'
           : '';
-    const procCancBadge = o.processoCancelamento && !o.cancelado
-      ? '<span style="font-size:8px;background:rgba(168,85,247,.2);color:#A855F7;border:1px solid rgba(168,85,247,.4);padding:1px 5px;border-radius:4px;margin-left:4px">⏸ CANC.</span>'
-      : '';
+    const procCancBadge = '';   // o selo "Em processo de cancelamento" agora vem junto do status (statusSecundario)
     // Badge de comentário não lido (💬)
     const _comentMs = o.ultimoComentarioEm?.toDate?.()?.getTime?.() || 0;
     const _vistoMs  = parseInt(localStorage.getItem('chatVisto_'+o.id)||'0',10);
@@ -3990,6 +3996,11 @@ window.saveObra=async function(){
         atualizadaEm:serverTimestamp() };
     }
 
+    // Cancelamento: o motivo é obrigatório (vai no e-mail ao fiscal e à empreiteira); sem data, usa hoje
+    if(patch.cancelado && !obraAntiga?.cancelado){
+      if(!String(patch.motivoCancelamento||'').trim()){ toast('Informe o motivo do cancelamento — ele é enviado por e-mail ao fiscal e à empreiteira.','err'); return; }
+      if(!patch.dataCancelamento) patch.dataCancelamento=hojeStr();
+    }
     // Registrar data de armazenamento na primeira confirmação (cobre gerente, estagiário, adm_odi)
     if(isEdit && patch.armazenado && !obraAntiga?.armazenado && !patch.armazenamentoData){
       patch.armazenamentoData = hojeStr();
@@ -4063,6 +4074,10 @@ window.saveObra=async function(){
       if(me.perfil==='empreiteira' && patch.impedimento &&
          (!obraAntiga?.impedimento || (obraAntiga?.tipoImpedimento||'')!==(patch.tipoImpedimento||'') || (obraAntiga?.impedimentoOutro||'')!==(patch.impedimentoOutro||''))){
         try{ await enviarEmailImpedimento({...obraAntiga,...patch}, !!obraAntiga?.impedimento); }catch(e){ console.warn('[Email Problema Executivo]',e); }
+      }
+      // E-mail quando a obra é cancelada → fiscal e empreiteira, com o motivo
+      if(patch.cancelado && !obraAntiga?.cancelado){
+        try{ await enviarEmailCancelamento({...obraAntiga,...patch}); }catch(e){ console.warn('[Email Cancelamento]',e); }
       }
       // E-mail quando empreiteira regulariza pendência
       if(me.perfil==='empreiteira'&&!obraAntiga?.regularizacaoData&&patch.regularizacaoData){
@@ -4469,6 +4484,45 @@ Acesse o sistema SPPC ARLAG para regularizar.`,
   // (sem marcarEnviado)
 }
 
+// Obra cancelada → fiscal e empreiteira, com o motivo (cópia: gerente da região e gerente geral).
+// Uma vez por obra (chave em "notificacoes"); se a obra for reativada e cancelada de novo, a chave muda com a data.
+async function enviarEmailCancelamento(obra){
+  const emFiscal = await emailDoFiscal(obra.fiscal);
+  const emp      = empreiteiras.find(e=>(e.nome||'').toUpperCase()===(obra.empreiteira||'').toUpperCase());
+  const emReg    = await emailGerenteRegional(obra.cidade);
+  const geral    = EMAILJS_CONFIG?.emailGerente;
+  const para     = [emFiscal, emp?.email].filter(Boolean).map(x=>String(x).trim());
+  if(!para.length){
+    console.warn('[Email Cancelamento] fiscal e empreiteira sem e-mail. fiscal=',obra.fiscal,'empreiteira=',obra.empreiteira);
+    toast('⚠️ Obra cancelada, mas o fiscal e a empreiteira não têm e-mail cadastrado — aviso não enviado.','warn');
+    return;
+  }
+  const chave = `cancelamento_${obra.id}_${obra.dataCancelamento||hojeStr()}`;
+  if(await jaEnviou(chave)) return;
+  const toEmail = [...new Set(para)].join(',');
+  const cc = [...new Set([emReg, geral].filter(Boolean).map(x=>String(x).trim()))]
+    .filter(x=>!para.some(p=>p.toLowerCase()===x.toLowerCase())).join(',');
+  const faltou = [!emFiscal?'fiscal '+(obra.fiscal||'—'):null, !emp?.email?'empreiteira '+(obra.empreiteira||'—'):null].filter(Boolean);
+  await enviarEmail(
+    `SPPC ARLAG – Obra CANCELADA | ${obra.numero} – ${obra.cidade}`,
+    `Olá, Fiscal e Empreiteira!
+
+A obra abaixo foi CANCELADA.
+
+• Obra: ${obra.numero}${obra.tipo?' ('+obra.tipo+')':''}
+• Cidade: ${obra.cidade||'—'}
+• Empreiteira: ${obra.empreiteira||'—'}
+• Fiscal: ${obra.fiscal||'—'}
+• Data do cancelamento: ${fmtTxt(obra.dataCancelamento||hojeStr())}
+• Motivo: ${String(obra.motivoCancelamento||'').trim()||'não informado'}
+• Cancelada por: ${me?.nome||'Gerente'}${faltou.length?'\n\n(E-mail não localizado para: '+faltou.join(' e ')+'.)':''}
+
+Não executar novos serviços nesta obra. Dúvidas, falar com a gerência.`,
+    toEmail, cc
+  );
+  await marcarEnviado(chave);
+  toast('E-mail de cancelamento enviado'+(faltou.length?' (sem e-mail para '+faltou.join(' e ')+')':' ao fiscal e à empreiteira')+'.', faltou.length?'warn':'ok');
+}
 // Problema executivo informado pela empreiteira → fiscal, com cópia para o gerente da região e o gerente geral
 async function enviarEmailImpedimento(obra, alteracao){
   const emFiscal = await emailDoFiscal(obra.fiscal);
